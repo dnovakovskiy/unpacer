@@ -29,6 +29,7 @@ from apple_workout import (  # noqa: E402
     save_apple_workout,
 )
 from meditation_builder import (  # noqa: E402
+    build_anchor_workout,
     build_breath_cadence_workout,
     build_custom_meditation_workout,
     build_lobby_reset_workout,
@@ -502,14 +503,21 @@ fi
 
 def get_garmin_client(ctx: dict):
     Garmin = _require_garmin()
-    if not os.path.exists(ctx["garmin_tokens"]):
-        sys.exit(
-            f"Garmin token not found at {ctx['garmin_tokens']}. "
-            f"Run: python3 scripts/unpacer_cli.py auth-garmin --athlete {ctx['slug']}"
-        )
-    api = Garmin()
-    api.login(ctx["garmin_tokens"])
-    return api
+    if os.path.exists(ctx["garmin_tokens"]):
+        api = Garmin()
+        api.login(ctx["garmin_tokens"])
+        return api
+    env_tok = (os.environ.get("GARMIN_TOKENS_JSON") or os.environ.get("GARMINTOKENS") or "").strip()
+    if env_tok:
+        if env_tok.startswith("{") and len(env_tok) <= 512:
+            env_tok = env_tok + (" " * (513 - len(env_tok)))
+        api = Garmin()
+        api.login(env_tok)
+        return api
+    sys.exit(
+        f"Garmin token not found at {ctx['garmin_tokens']} (and GARMIN_TOKENS_JSON not set). "
+        f"Run: python3 scripts/unpacer_cli.py auth-garmin --athlete {ctx['slug']}"
+    )
 
 
 def get_strava_token(ctx: dict) -> str:
@@ -1002,12 +1010,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_med.add_argument(
         "--preset",
-        choices=["lobby-reset", "waking-up", "nsdr", "wim-hof", "box", "4-7-8", "coherence", "custom"],
+        choices=["lobby-reset", "anchor", "waking-up", "nsdr", "wim-hof", "box", "4-7-8", "coherence", "custom"],
         default="lobby-reset",
         help="Meditation or breathwork protocol preset",
     )
     p_med.add_argument("--name", default=None, help="Optional custom workout title")
     p_med.add_argument("--duration-min", type=int, default=10, help="Duration in minutes (for timed presets)")
+    p_med.add_argument("--interval-sec", type=int, default=120, help="Seconds between grounding buzzes (for --preset anchor)")
     p_med.add_argument(
         "--style",
         choices=["open-awareness", "breath", "headless", "body-scan", "race-calm"],
@@ -1257,6 +1266,10 @@ def main() -> None:
     if args.cmd == "upload-meditation":
         if args.preset == "lobby-reset":
             payload = build_lobby_reset_workout(duration_min=args.duration_min, name=args.name)
+        elif args.preset == "anchor":
+            payload = build_anchor_workout(
+                duration_min=args.duration_min, interval_sec=args.interval_sec, name=args.name
+            )
         elif args.preset == "waking-up":
             payload = build_waking_up_style_workout(
                 duration_min=args.duration_min, style=args.style, name=args.name

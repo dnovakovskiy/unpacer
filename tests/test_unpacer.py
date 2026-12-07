@@ -33,6 +33,14 @@ class TestMeditationBuilder(unittest.TestCase):
             self.assertIsNone(s["exerciseName"])
             self.assertTrue(len(s["description"]) > 10)
 
+    def test_anchor_preset(self):
+        w = meditation_builder.build_anchor_workout(duration_min=10, interval_sec=120)
+        steps = w["workoutSegments"][0]["workoutSteps"]
+        self.assertEqual(steps[0]["type"], "RepeatGroupDTO")
+        self.assertEqual(steps[0]["numberOfIterations"], 5)
+        self.assertEqual(steps[0]["workoutSteps"][0]["endConditionValue"], 120.0)
+        self.assertEqual(steps[1]["stepType"]["stepTypeKey"], "cooldown")
+
     def test_waking_up_styles(self):
         for style in ("open-awareness", "breath", "headless", "body-scan", "race-calm"):
             w = meditation_builder.build_waking_up_style_workout(duration_min=15, style=style)

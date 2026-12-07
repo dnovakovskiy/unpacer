@@ -167,6 +167,34 @@ def build_lobby_reset_workout(duration_min: int = 10, name: str | None = None) -
     return _wrap_yoga_workout(wname, desc, steps)
 
 
+def build_anchor_workout(
+    duration_min: int = 10,
+    interval_sec: int = 120,
+    name: str | None = None,
+) -> dict[str, Any]:
+    """
+    Minimal periodic vibration grounding anchor (e.g., 10m total, 1 gentle buzz every 2m).
+    Zero text clutter: sit quietly, close eyes, and return to breath/body on each pulse.
+    """
+    total_sec = max(2, int(duration_min)) * 60
+    step_sec = max(30, int(interval_sec))
+    iters = max(1, round(total_sec / step_sec))
+    actual_min = round((iters * step_sec) / 60, 1)
+    min_label = int(actual_min) if actual_min == int(actual_min) else actual_min
+
+    wname = name or f"Grounding Anchor ({min_label}m / {step_sec}s)"
+    desc = (
+        f"Minimal phone-free {min_label}m grounding anchor: one quiet wrist vibration every {step_sec}s "
+        f"({iters} intervals). Close eyes; each buzz simply invites attention back to breath and posture."
+    )
+    pulse_step = _make_yoga_step(
+        2, "interval", "time", float(step_sec), "Quiet anchor: notice breath & body.", child_step_id=1
+    )
+    rep = _make_yoga_repeat(1, iters, [pulse_step], child_step_id=1)
+    cd = _make_yoga_step(3, "cooldown", "time", 30, "Three slow breaths. Open eyes calmly.")
+    return _wrap_yoga_workout(wname, desc, [rep, cd])
+
+
 def build_waking_up_style_workout(
     duration_min: int = 15,
     style: str = "open-awareness",
