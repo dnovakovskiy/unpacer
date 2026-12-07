@@ -1,41 +1,244 @@
 #!/usr/bin/env python3
 """
-Unpacer CLI: Garmin Connect & Strava Telemetry + Structured Running & Strength Workout Builder.
+Unpacer CLI: Multi-Athlete Telemetry (Garmin + Strava + Apple Health) &
+Dual-Watch Structured Workout Builder (Garmin Fenix/Forerunner + Apple Watch WorkoutKit +
+Phone-Free Guided Meditation / Wim Hof Breathwork).
 """
+from __future__ import annotations
+
 import argparse
 import getpass
 import json
 import os
+import re
+import stat
 import sys
 import time
+from datetime import datetime
 from urllib.parse import parse_qs, urlparse
-import requests
-from garminconnect import Garmin
 
-DEFAULT_CRED = os.path.expanduser("~/.unpacer/credentials")
+# Ensure sibling modules in scripts/ are importable regardless of current working directory
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from apple_workout import (  # noqa: E402
+    format_intervals_icu_workout,
+    garmin_workout_to_apple_plan,
+    parse_apple_health_export,
+    save_apple_workout,
+)
+from meditation_builder import (  # noqa: E402
+    build_breath_cadence_workout,
+    build_custom_meditation_workout,
+    build_lobby_reset_workout,
+    build_nsdr_workout,
+    build_waking_up_style_workout,
+    build_wim_hof_workout,
+)
+
+DEFAULT_UNPACER_HOME = os.path.expanduser("~/.unpacer")
+DEFAULT_CRED = os.path.join(DEFAULT_UNPACER_HOME, "credentials")
 FALLBACK_CRED = "/home/antigravity/.gemini/jetski/credentials"
 _AUTO_CRED = DEFAULT_CRED if os.path.exists(DEFAULT_CRED) or not os.path.exists(FALLBACK_CRED) else FALLBACK_CRED
-CRED_DIR = os.path.expanduser(os.environ.get("UNPACER_CRED_DIR", _AUTO_CRED))
-GARMIN_TOKENS = os.path.join(CRED_DIR, "garmin_tokens.json")
-STRAVA_TOKENS = os.path.join(CRED_DIR, "strava_tokens.json")
+CRED_ROOT = os.path.expanduser(os.environ.get("UNPACER_CRED_DIR", _AUTO_CRED))
 
-DEFAULT_VAULT = os.path.expanduser("~/.unpacer/vault")
-VAULT_DIR = os.path.expanduser(os.environ.get("UNPACER_VAULT_DIR", DEFAULT_VAULT))
+DEFAULT_VAULT_ROOT = os.path.join(DEFAULT_UNPACER_HOME, "vault")
+VAULT_ROOT_ENV = os.environ.get("UNPACER_VAULT_DIR")
+
+ATHLETES_REGISTRY = os.path.expanduser(
+    os.environ.get("UNPACER_ATHLETES_FILE", os.path.join(DEFAULT_UNPACER_HOME, "athletes.json"))
+)
+STRAVA_APP_CREDS = os.path.join(CRED_ROOT, "_strava_app.json")
 
 DRILLS_URL = "https://youtube.com/shorts/HFVc139J8ME?si=debH58mKx8ewQUh4"
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_FORBIDDEN_SECRET_KEYS = {"password", "passwd", "pwd", "garmin_password", "strava_password"}
 
 
-def ensure_cred_dir() -> None:
-    os.makedirs(CRED_DIR, mode=0o700, exist_ok=True)
+def _require_requests():
     try:
-        os.chmod(CRED_DIR, 0o700)
+        import requests  # type: ignore
+
+        return requests
+    except ImportError:
+        sys.exit("Missing dependency 'requests'. Install with: uv pip install requests")
+
+
+def _require_garmin():
+    try:
+        from garminconnect import Garmin  # type: ignore
+
+        return Garmin
+    except ImportError:
+        sys.exit(
+            'Missing dependency \'garminconnect\'. Install with: '
+            'uv pip install "garminconnect==0.3.2" curl-cffi requests'
+        )
+
+
+def validate_slug(slug: str) -> str:
+    s = slug.strip().lower()
+    if not _SLUG_RE.match(s):
+        raise ValueError(
+            f"Invalid athlete slug '{slug}'. Use lowercase letters, digits, '-' or '_' (max 32 chars)."
+        )
+    return s
+
+
+def find_enclosing_git_dir(path: str) -> str | None:
+    """Return the enclosing git repo root if path sits inside a git working tree, else None."""
+    cur = os.path.abspath(os.path.expanduser(path))
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def assert_outside_git_repo(path: str, label: str = "Credentials") -> None:
+    repo = find_enclosing_git_dir(path)
+    if repo is not None:
+        raise RuntimeError(
+            f"SECURITY REFUSAL: {label} path '{os.path.abspath(path)}' is inside git repo '{repo}'. "
+            "Store credentials strictly outside any repository (default: ~/.unpacer/credentials/)."
+        )
+
+
+def ensure_private_dir(path: str) -> None:
+    assert_outside_git_repo(path, "Private directory")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
     except OSError:
         pass
 
 
-def auth_garmin() -> None:
-    """Interactive local Garmin Connect OAuth login. Password is never saved."""
-    print("Garmin Connect local login (your password is hidden and never saved to disk).")
+def write_secret_json(path: str, data: object) -> None:
+    """Atomically write sensitive JSON with 0600 permissions outside any git repository."""
+    abs_path = os.path.abspath(os.path.expanduser(path))
+    assert_outside_git_repo(abs_path, "Token file")
+    ensure_private_dir(os.path.dirname(abs_path))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(abs_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+    finally:
+        try:
+            os.chmod(abs_path, 0o600)
+        except OSError:
+            pass
+
+
+def shred_file(path: str) -> bool:
+    """Best-effort overwrite with zeros and unlink a temporary token staging file."""
+    abs_path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(abs_path):
+        return False
+    try:
+        size = os.path.getsize(abs_path)
+        with open(abs_path, "r+b") as fh:
+            if size > 0:
+                fh.write(b"\x00" * size)
+                fh.flush()
+                os.fsync(fh.fileno())
+    except OSError:
+        pass
+    os.unlink(abs_path)
+    return True
+
+
+def load_athletes_registry() -> dict:
+    if not os.path.exists(ATHLETES_REGISTRY):
+        return {"default": None, "athletes": {}}
+    with open(ATHLETES_REGISTRY, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    data.setdefault("default", None)
+    data.setdefault("athletes", {})
+    return data
+
+
+def save_athletes_registry(data: dict) -> None:
+    write_secret_json(ATHLETES_REGISTRY, data)
+
+
+def resolve_athlete_context(athlete_arg: str | None) -> dict:
+    """
+    Resolve isolated credentials & vault paths for a named athlete, with clean
+    backward compatibility for legacy single-athlete setups (~/.unpacer/credentials/*_tokens.json).
+    """
+    reg = load_athletes_registry()
+    raw_slug = athlete_arg or os.environ.get("UNPACER_ATHLETE") or reg.get("default")
+    if raw_slug:
+        slug = validate_slug(raw_slug)
+        profile = reg.get("athletes", {}).get(slug, {})
+        cred_dir = os.path.join(CRED_ROOT, slug)
+        season_year = int(profile.get("season_year") or datetime.now().year)
+        if profile.get("vault_dir"):
+            vault_dir = os.path.expanduser(profile["vault_dir"])
+        elif VAULT_ROOT_ENV and not athlete_arg:
+            vault_dir = os.path.expanduser(VAULT_ROOT_ENV)
+        else:
+            base_vault = os.path.expanduser(VAULT_ROOT_ENV) if VAULT_ROOT_ENV else DEFAULT_VAULT_ROOT
+            vault_dir = os.path.join(base_vault, f"{slug}-running-{season_year}")
+        return {
+            "slug": slug,
+            "display_name": profile.get("display_name") or slug,
+            "watch": profile.get("watch") or "garmin",
+            "season_year": season_year,
+            "cred_dir": cred_dir,
+            "garmin_tokens": os.path.join(cred_dir, "garmin_tokens.json"),
+            "strava_tokens": os.path.join(cred_dir, "strava_tokens.json"),
+            "intervals_tokens": os.path.join(cred_dir, "intervals_tokens.json"),
+            "vault_dir": vault_dir,
+            "legacy": False,
+        }
+
+    # Legacy single-athlete root paths
+    vault_dir = os.path.expanduser(VAULT_ROOT_ENV) if VAULT_ROOT_ENV else DEFAULT_VAULT_ROOT
+    return {
+        "slug": "default",
+        "display_name": "Default Athlete",
+        "watch": "garmin",
+        "season_year": datetime.now().year,
+        "cred_dir": CRED_ROOT,
+        "garmin_tokens": os.path.join(CRED_ROOT, "garmin_tokens.json"),
+        "strava_tokens": os.path.join(CRED_ROOT, "strava_tokens.json"),
+        "intervals_tokens": os.path.join(CRED_ROOT, "intervals_tokens.json"),
+        "vault_dir": vault_dir,
+        "legacy": True,
+    }
+
+
+def _strip_forbidden_keys(obj: object) -> tuple[object, list[str]]:
+    removed: list[str] = []
+    if isinstance(obj, dict):
+        cleaned = {}
+        for k, v in obj.items():
+            if str(k).lower() in _FORBIDDEN_SECRET_KEYS:
+                removed.append(str(k))
+            else:
+                cv, sub = _strip_forbidden_keys(v)
+                cleaned[k] = cv
+                removed.extend(sub)
+        return cleaned, removed
+    if isinstance(obj, list):
+        out = []
+        for item in obj:
+            ci, sub = _strip_forbidden_keys(item)
+            out.append(ci)
+            removed.extend(sub)
+        return out, removed
+    return obj, removed
+
+
+def auth_garmin(ctx: dict) -> None:
+    """Interactive local Garmin Connect OAuth login. Password is hidden and never saved."""
+    Garmin = _require_garmin()
+    print(f"Garmin Connect local login for [{ctx['slug']}] (password is hidden and never saved).")
     email = input("Garmin Connect email: ").strip()
     pwd = getpass.getpass("Garmin Connect password: ")
     api = Garmin(email, pwd, return_on_mfa=True)
@@ -43,18 +246,19 @@ def auth_garmin() -> None:
     if isinstance(result, tuple) and len(result) == 2 and result[0] == "needs_mfa":
         mfa_code = input("Garmin MFA / 2FA code: ").strip()
         api.resume_login(result[1], mfa_code)
-    ensure_cred_dir()
-    api.client.dump(GARMIN_TOKENS)
+    ensure_private_dir(ctx["cred_dir"])
+    assert_outside_git_repo(ctx["garmin_tokens"], "Garmin token")
+    api.client.dump(ctx["garmin_tokens"])
     try:
-        os.chmod(GARMIN_TOKENS, 0o600)
+        os.chmod(ctx["garmin_tokens"], 0o600)
     except OSError:
         pass
-    name = "Garmin Athlete"
+    name = ctx["display_name"]
     try:
         name = api.get_full_name() or name
     except Exception:
         pass
-    print(f"Connected as {name}! Saved OAuth session token to {GARMIN_TOKENS} (chmod 600).")
+    print(f"Connected [{ctx['slug']}] as {name}! Saved OAuth session token to {ctx['garmin_tokens']} (chmod 600).")
     print("Your password was NOT saved.")
 
 
@@ -69,24 +273,59 @@ def extract_oauth_code(raw_input: str) -> str:
     return s
 
 
-def auth_strava() -> None:
-    """Interactive local Strava OAuth setup (no password ever entered)."""
-    print("Strava OAuth setup (no Strava password needed; uses official OAuth).")
-    print("Get your Client ID and Client Secret from https://www.strava.com/settings/api")
-    client_id = input("Strava Client ID: ").strip()
-    client_secret = getpass.getpass("Strava Client Secret (hidden): ").strip()
+def _load_or_prompt_strava_app(need_secret: bool = True) -> tuple[str, str]:
+    saved_id = None
+    saved_secret = None
+    if os.path.exists(STRAVA_APP_CREDS):
+        try:
+            with open(STRAVA_APP_CREDS, "r", encoding="utf-8") as fh:
+                app = json.load(fh)
+            saved_id = app.get("client_id")
+            saved_secret = app.get("client_secret")
+        except Exception:
+            pass
+
+    if saved_id and (not need_secret or saved_secret):
+        return str(saved_id), str(saved_secret or "")
+
+    print("Get your Strava API Client ID & Client Secret once at https://www.strava.com/settings/api")
+    client_id = saved_id or input("Strava Client ID: ").strip()
+    client_secret = saved_secret or (getpass.getpass("Strava Client Secret (hidden): ").strip() if need_secret else "")
+    if client_id and client_secret:
+        write_secret_json(STRAVA_APP_CREDS, {"client_id": client_id, "client_secret": client_secret})
+    return client_id, client_secret
+
+
+def auth_strava(ctx: dict, auth_url_only: bool = False, redirect_uri: str = "http://localhost/exchange_token") -> None:
+    """
+    Interactive local Strava OAuth setup (zero passwords).
+    Supports --auth-url-only so a coach can send a zero-secret authorization link to a friend;
+    the friend clicks Authorize and returns only the single-use ?code=... redirect URL.
+    """
+    client_id, client_secret = _load_or_prompt_strava_app(need_secret=not auth_url_only)
     auth_url = (
         "https://www.strava.com/oauth/authorize"
         f"?client_id={client_id}"
         "&response_type=code"
-        "&redirect_uri=http://localhost/exchange_token"
+        f"&redirect_uri={redirect_uri}"
         "&approval_prompt=force"
         "&scope=read,activity:read_all,profile:read_all"
     )
-    print("\n1. Open this URL in your browser and click Authorize:\n")
+    if auth_url_only:
+        print(f"Send this zero-secret Strava authorization URL to [{ctx['slug']}]:\n")
+        print(f"  {auth_url}\n")
+        print(
+            "Ask them to click Authorize in their own browser (their password never leaves Strava),\n"
+            "then copy the redirected localhost URL (or '?code=...' value) and share only that code.\n"
+            f"Finish with: python3 scripts/unpacer_cli.py auth-strava --athlete {ctx['slug']}"
+        )
+        return
+
+    requests = _require_requests()
+    print(f"\n1. Open (or send to [{ctx['slug']}]) this URL in a browser and click Authorize:\n")
     print(f"   {auth_url}\n")
-    print("2. Your browser will redirect to a localhost URL (an error page is normal).")
-    raw = input("3. Paste the full redirect URL (or just the 'code' value): ")
+    print("2. The browser will redirect to localhost (an error page is normal).")
+    raw = getpass.getpass("3. Paste the full redirect URL or '?code=...' (hidden): ")
     code = extract_oauth_code(raw)
     resp = requests.post(
         "https://www.strava.com/oauth/token",
@@ -107,27 +346,181 @@ def auth_strava() -> None:
         "refresh_token": tok["refresh_token"],
         "expires_at": tok["expires_at"],
     }
-    ensure_cred_dir()
-    with open(STRAVA_TOKENS, "w") as f:
-        json.dump(saved, f, indent=2)
-    try:
-        os.chmod(STRAVA_TOKENS, 0o600)
-    except OSError:
-        pass
+    write_secret_json(ctx["strava_tokens"], saved)
     athlete = tok.get("athlete") or {}
-    full_name = f"{athlete.get('firstname', '')} {athlete.get('lastname', '')}".strip() or "Strava Athlete"
-    print(f"Connected as {full_name}! Saved auto-refreshing OAuth tokens to {STRAVA_TOKENS} (chmod 600).")
+    full_name = f"{athlete.get('firstname', '')} {athlete.get('lastname', '')}".strip() or ctx["display_name"]
+    print(
+        f"Connected [{ctx['slug']}] as {full_name}! Saved auto-refreshing OAuth tokens to "
+        f"{ctx['strava_tokens']} (chmod 600)."
+    )
 
 
-def get_garmin_client() -> Garmin:
+def auth_intervals(ctx: dict) -> None:
+    """Save Intervals.icu API key locally (chmod 600) for Apple Watch / calendar workout push."""
+    print(f"Intervals.icu API setup for [{ctx['slug']}] (from https://intervals.icu/settings -> Developer Settings).")
+    athlete_id = input("Intervals.icu Athlete ID (or press Enter for '0' = self): ").strip() or "0"
+    api_key = getpass.getpass("Intervals.icu API Key (hidden): ").strip()
+    if not api_key:
+        sys.exit("Aborted: API key cannot be empty.")
+    write_secret_json(ctx["intervals_tokens"], {"athlete_id": athlete_id, "api_key": api_key})
+    print(f"Saved Intervals.icu API credentials for [{ctx['slug']}] to {ctx['intervals_tokens']} (chmod 600).")
+
+
+def ingest_token(ctx: dict, provider: str, from_file: str | None, from_stdin: bool, keep_source: bool) -> None:
+    """
+    Low-exposure token ingestion:
+    - Accepts token JSON via stdin (never touches a temp file) OR a staging file.
+    - Strips any accidental password keys and validates basic provider structure.
+    - Writes strictly outside any git repo with chmod 0600.
+    - Shreds (zero-overwrites + unlinks) the staging file by default so tokens never linger.
+    """
+    if bool(from_file) == bool(from_stdin):
+        sys.exit("Specify exactly one of --from-file PATH or --stdin.")
+
+    if from_stdin:
+        raw_text = sys.stdin.read()
+    else:
+        assert from_file is not None
+        with open(os.path.expanduser(from_file), "r", encoding="utf-8") as fh:
+            raw_text = fh.read()
+
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        sys.exit(f"Invalid JSON in token input: {exc}")
+
+    cleaned, stripped = _strip_forbidden_keys(payload)
+    if stripped:
+        print(f"WARNING: Stripped forbidden password key(s) from token payload: {', '.join(sorted(set(stripped)))}")
+
+    if provider == "strava":
+        if not isinstance(cleaned, dict) or not (cleaned.get("refresh_token") or cleaned.get("access_token")):
+            sys.exit("Invalid Strava token JSON: expected 'refresh_token' or 'access_token'.")
+        dest = ctx["strava_tokens"]
+    elif provider == "intervals":
+        if not isinstance(cleaned, dict) or not cleaned.get("api_key"):
+            sys.exit("Invalid Intervals.icu token JSON: expected 'api_key'.")
+        cleaned.setdefault("athlete_id", "0")
+        dest = ctx["intervals_tokens"]
+    elif provider == "garmin":
+        if not isinstance(cleaned, (dict, list)) or not cleaned:
+            sys.exit("Invalid Garmin token JSON: expected non-empty OAuth token payload.")
+        dest = ctx["garmin_tokens"]
+    else:
+        sys.exit(f"Unsupported provider: {provider}")
+
+    write_secret_json(dest, cleaned)
+    print(f"Ingested {provider} token for [{ctx['slug']}] -> {dest} (chmod 600).")
+
+    if from_file and not keep_source:
+        if shred_file(from_file):
+            print(f"Shredded & deleted staging file: {from_file}")
+
+
+def run_doctor(repo_dir: str, install_git_hook: bool) -> int:
+    """Audit credential isolation, file permissions, and scan repo for stray secret/telemetry files."""
+    issues = 0
+    print("=== Unpacer Security & Isolation Doctor ===")
+    for label, path in [("CRED_ROOT", CRED_ROOT), ("ATHLETES_REGISTRY", ATHLETES_REGISTRY)]:
+        git_root = find_enclosing_git_dir(path)
+        if git_root:
+            print(f"[FAIL] {label} ({path}) is inside git repo {git_root}!")
+            issues += 1
+        else:
+            print(f"[OK]   {label} ({path}) is outside any git repo.")
+
+    if os.path.exists(CRED_ROOT):
+        for root, dirs, files in os.walk(CRED_ROOT):
+            dmode = stat.S_IMODE(os.stat(root).st_mode)
+            if dmode & 0o077:
+                print(f"[WARN] Tightening dir permissions on {root} ({oct(dmode)} -> 0o700)")
+                try:
+                    os.chmod(root, 0o700)
+                except OSError:
+                    issues += 1
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                fmode = stat.S_IMODE(os.stat(fpath).st_mode)
+                if fmode & 0o077:
+                    print(f"[WARN] Tightening file permissions on {fpath} ({oct(fmode)} -> 0o600)")
+                    try:
+                        os.chmod(fpath, 0o600)
+                    except OSError:
+                        issues += 1
+                else:
+                    print(f"[OK]   Secret file mode 0600 verified: {fpath}")
+
+    abs_repo = os.path.abspath(repo_dir)
+    suspect_patterns = (
+        re.compile(r".*tokens.*\.json$", re.I),
+        re.compile(r"^athletes\.json$", re.I),
+        re.compile(r"^export\.xml$", re.I),
+        re.compile(r".*\.workout$", re.I),
+        re.compile(r".*SOURCE_.*\.json$", re.I),
+        re.compile(r".*\.fit$", re.I),
+    )
+    if os.path.isdir(abs_repo):
+        for root, dirs, files in os.walk(abs_repo):
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "__pycache__", ".venv", "venv")]
+            for fname in files:
+                if any(p.match(fname) for p in suspect_patterns):
+                    rel = os.path.relpath(os.path.join(root, fname), abs_repo)
+                    print(f"[FAIL] Stray sensitive/personal file inside repo: {rel}")
+                    issues += 1
+        if issues == 0:
+            print(f"[OK]   No stray token/export files detected inside {abs_repo}.")
+
+    if install_git_hook:
+        git_dir = os.path.join(abs_repo, ".git")
+        if not os.path.isdir(git_dir):
+            print(f"[FAIL] Cannot install pre-commit hook: {abs_repo} is not a git repo root.")
+            issues += 1
+        else:
+            hook_path = os.path.join(git_dir, "hooks", "pre-commit")
+            hook_body = """#!/usr/bin/env bash
+set -euo pipefail
+STAGED=$(git diff --cached --name-only)
+BLOCKED_RE='(tokens.*\\.json$|credentials|athletes\\.json$|export\\.xml$|\\.workout$|\\.fit$|SOURCE_.*\\.json$)'
+if echo "$STAGED" | grep -Eiq "$BLOCKED_RE"; then
+  echo "UNPACER PRE-COMMIT BLOCK: Refusing to commit credential or personal athlete file:"
+  echo "$STAGED" | grep -Ei "$BLOCKED_RE"
+  exit 1
+fi
+if git diff --cached -U0 | grep -Eq '"(refresh_token|client_secret|oauth_token_secret|garmin_password)"\\s*:'; then
+  echo "UNPACER PRE-COMMIT BLOCK: OAuth secret key detected in staged diff!"
+  exit 1
+fi
+"""
+            with open(hook_path, "w", encoding="utf-8") as fh:
+                fh.write(hook_body)
+            os.chmod(hook_path, 0o755)
+            print(f"[OK]   Installed anti-leak pre-commit hook at {hook_path}")
+
+    print(f"Doctor finished with {issues} issue(s).")
+    return 1 if issues else 0
+
+
+def get_garmin_client(ctx: dict):
+    Garmin = _require_garmin()
+    if not os.path.exists(ctx["garmin_tokens"]):
+        sys.exit(
+            f"Garmin token not found at {ctx['garmin_tokens']}. "
+            f"Run: python3 scripts/unpacer_cli.py auth-garmin --athlete {ctx['slug']}"
+        )
     api = Garmin()
-    api.login(GARMIN_TOKENS)
+    api.login(ctx["garmin_tokens"])
     return api
 
 
-def get_strava_token() -> str:
-    with open(STRAVA_TOKENS, "r") as f:
-        t = json.load(f)
+def get_strava_token(ctx: dict) -> str:
+    requests = _require_requests()
+    if not os.path.exists(ctx["strava_tokens"]):
+        sys.exit(
+            f"Strava token not found at {ctx['strava_tokens']}. "
+            f"Run: python3 scripts/unpacer_cli.py auth-strava --athlete {ctx['slug']}"
+        )
+    with open(ctx["strava_tokens"], "r", encoding="utf-8") as fh:
+        t = json.load(fh)
     if t.get("expires_at", 0) < time.time() + 300:
         resp = requests.post(
             "https://www.strava.com/oauth/token",
@@ -140,10 +533,8 @@ def get_strava_token() -> str:
             timeout=15,
         )
         resp.raise_for_status()
-        new_t = resp.json()
-        t.update(new_t)
-        with open(STRAVA_TOKENS, "w") as f:
-            json.dump(t, f, indent=2)
+        t.update(resp.json())
+        write_secret_json(ctx["strava_tokens"], t)
     return t["access_token"]
 
 
@@ -169,8 +560,8 @@ def make_exec_step(
 ) -> dict:
     """
     Create a Garmin ExecutableStepDTO.
-    - Setting pace_fast & pace_slow triggers the Fenix 8 Pro Pace Gauge screen (Red/Green/Red arc + live pace).
-    - Setting hr_zone (1..5) or hr_low/hr_high triggers the Fenix 8 Pro HR Zone Gauge screen.
+    - Setting pace_fast & pace_slow triggers the Pace Gauge screen (Red/Green/Red arc + live pace).
+    - Setting hr_zone (1..5) or hr_low/hr_high triggers the HR Zone Gauge screen.
     """
     step_types = {
         "warmup": (1, "warmup", 1),
@@ -306,23 +697,27 @@ def build_finalsurge_interval_workout(
     rep_cond_val: float,
     pace_fast: str | None = None,
     pace_slow: str | None = None,
+    hr_zone: int | None = None,
     rest_cond_key: str = "time",
     rest_cond_val: float = 120.0,
     wup_pace_fast: str | None = "4:45",
     wup_pace_slow: str | None = "5:25",
+    wup_hr_zone: int | None = None,
     cd_pace_fast: str | None = "4:55",
     cd_pace_slow: str | None = "5:45",
+    cd_hr_zone: int | None = None,
 ) -> dict:
     """
-    Build a Final Surge style interval workout with Pace Gauge enabled on Warmup, Intervals, and Cooldown
-    so the Fenix 8 Pro automatically displays the speed/pace gauge on every step without overriding default layouts.
+    Build a Final Surge style interval workout with Pace or HR Zone Gauge enabled on Warmup,
+    Intervals, and Cooldown so the watch automatically displays live target gauges on every step.
     """
     wup = make_exec_step(
         1,
         "warmup",
         "lap.button",
-        pace_fast=wup_pace_fast,
-        pace_slow=wup_pace_slow,
+        pace_fast=None if wup_hr_zone else wup_pace_fast,
+        pace_slow=None if wup_hr_zone else wup_pace_slow,
+        hr_zone=wup_hr_zone,
         description="Easy Warmup + Drills + Strides (Press LAP when ready for Rep 1)",
     )
     active = make_exec_step(
@@ -330,8 +725,9 @@ def build_finalsurge_interval_workout(
         "interval",
         rep_cond_key,
         rep_cond_val,
-        pace_fast=pace_fast,
-        pace_slow=pace_slow,
+        pace_fast=None if hr_zone else pace_fast,
+        pace_slow=None if hr_zone else pace_slow,
+        hr_zone=hr_zone,
         child_step_id=1,
     )
     rest = make_exec_step(
@@ -346,8 +742,9 @@ def build_finalsurge_interval_workout(
         5,
         "cooldown",
         "lap.button",
-        pace_fast=cd_pace_fast,
-        pace_slow=cd_pace_slow,
+        pace_fast=None if cd_hr_zone else cd_pace_fast,
+        pace_slow=None if cd_hr_zone else cd_pace_slow,
+        hr_zone=cd_hr_zone,
         description="Easy Cooldown Jog",
     )
 
@@ -373,92 +770,552 @@ def build_finalsurge_interval_workout(
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Unpacer CLI (Garmin + Strava + Structured Workout Builder)")
+def _slugify_filename(name: str) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9_-]+", "_", name.strip()).strip("_").lower()
+    return clean or "unpacer_workout"
+
+
+def _fetch_recent_strava(ctx: dict, limit: int, save: bool) -> None:
+    requests = _require_requests()
+    token = get_strava_token(ctx)
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = requests.get(
+        f"https://www.strava.com/api/v3/athlete/activities?per_page={limit}",
+        headers=headers,
+        timeout=15,
+    )
+    resp.raise_for_status()
+    acts = resp.json()
+    print(f"=== Recent Strava Activities [{ctx['slug']}] ({len(acts)}) ===")
+    for a in acts:
+        dist_km = (a.get("distance") or 0) / 1000.0
+        dur_s = a.get("moving_time") or a.get("elapsed_time") or 0
+        hr = a.get("average_heartrate")
+        print(
+            f"{a.get('start_date_local')} | ID {a.get('id')} | {a.get('sport_type') or a.get('type')} | "
+            f"{a.get('name')} | {dist_km:.2f} km | {dur_s/60:.1f} min | HR {hr}"
+        )
+    if save:
+        os.makedirs(ctx["vault_dir"], exist_ok=True)
+        out_path = os.path.join(ctx["vault_dir"], "recent_strava_activities.json")
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump(acts, fh, indent=2)
+        print(f"Saved {len(acts)} Strava activities to {out_path}")
+
+
+def _fetch_recent_apple_health(ctx: dict, limit: int) -> None:
+    summary_path = os.path.join(ctx["vault_dir"], "apple_health_summary.json")
+    if not os.path.exists(summary_path):
+        sys.exit(
+            f"No Apple Health summary found at {summary_path}. "
+            f"Run: python3 scripts/unpacer_cli.py import-apple-health --athlete {ctx['slug']} --file /path/to/export.zip"
+        )
+    with open(summary_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    s = data.get("summary") or {}
+    print(
+        f"=== Apple Health Summary [{ctx['slug']}] "
+        f"(Runs: {s.get('total_runs')}, Avg: {s.get('avg_weekly_km')} km/wk, "
+        f"{s.get('avg_runs_per_week')} runs/wk, Longest: {s.get('longest_run_km')} km, "
+        f"RHR: {s.get('latest_rhr_bpm')} bpm, HRV: {s.get('latest_hrv_sdnn_ms')} ms) ==="
+    )
+    for w in (data.get("workouts") or [])[:limit]:
+        print(
+            f"{w.get('startTimeLocal')} | {w.get('activityType')} | "
+            f"{w.get('distance_km', 0):.2f} km | {w.get('duration_min', 0):.1f} min | HR {w.get('averageHR')}"
+        )
+
+
+def _push_to_intervals(ctx: dict, garmin_payload: dict, schedule_date: str) -> None:
+    requests = _require_requests()
+    if not os.path.exists(ctx["intervals_tokens"]):
+        sys.exit(
+            f"Intervals.icu credentials not found at {ctx['intervals_tokens']}. "
+            f"Run: python3 scripts/unpacer_cli.py auth-intervals --athlete {ctx['slug']}"
+        )
+    with open(ctx["intervals_tokens"], "r", encoding="utf-8") as fh:
+        creds = json.load(fh)
+    athlete_id = creds.get("athlete_id") or "0"
+    api_key = creds["api_key"]
+    workout_text = format_intervals_icu_workout(garmin_payload)
+    body = {
+        "category": "WORKOUT",
+        "start_date_local": f"{schedule_date}T00:00:00",
+        "type": "Run",
+        "name": garmin_payload.get("workoutName") or "Unpacer Workout",
+        "description": workout_text,
+    }
+    url = f"https://intervals.icu/api/v1/athlete/{athlete_id}/events"
+    resp = requests.post(url, auth=("API_KEY", api_key), json=body, timeout=15)
+    resp.raise_for_status()
+    res = resp.json()
+    print(
+        f"Scheduled on Intervals.icu for [{ctx['slug']}] on {schedule_date}: "
+        f"Event ID {res.get('id')} ({res.get('name')})"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument(
+        "--athlete",
+        default=argparse.SUPPRESS,
+        help="Athlete profile slug (enables multi-athlete single-instance coaching)",
+    )
+
+    parser = argparse.ArgumentParser(
+        description="Unpacer CLI (Multi-Athlete Garmin + Apple Watch + Strava + Guided Meditation Builder)",
+    )
+    parser.add_argument(
+        "--athlete",
+        default=None,
+        help="Athlete profile slug (defaults to UNPACER_ATHLETE or registered default athlete)",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("paths", help="Print resolved local credentials and private vault paths")
-    sub.add_parser("auth-garmin", help="Interactive local Garmin Connect login (password hidden, never saved)")
-    sub.add_parser("auth-strava", help="Interactive local Strava OAuth setup (no password needed)")
+    # Athlete registry commands
+    p_ath = sub.add_parser("athlete", help="Manage multiple athlete profiles in one Unpacer instance")
+    ath_sub = p_ath.add_subparsers(dest="athlete_cmd", required=True)
+    p_ath_add = ath_sub.add_parser("add", help="Register a new athlete profile (Garmin or Apple Watch)")
+    p_ath_add.add_argument("slug", help="Short lowercase athlete slug, e.g. 'alex' or 'sam'")
+    p_ath_add.add_argument("--name", default="", help="Display name")
+    p_ath_add.add_argument("--watch", choices=["garmin", "apple_watch"], default="garmin")
+    p_ath_add.add_argument("--year", type=int, default=datetime.now().year)
+    p_ath_add.add_argument("--vault-dir", default=None, help="Optional custom private vault directory")
+    p_ath_add.add_argument("--default", action="store_true", help="Set as default athlete")
+    ath_sub.add_parser("list", help="List registered athlete profiles and connected tokens")
+    p_ath_def = ath_sub.add_parser("default", help="Switch the default active athlete")
+    p_ath_def.add_argument("slug", help="Athlete slug")
 
-    p_sync = sub.add_parser("recent", help="Fetch recent Garmin & Strava runs")
+    # Paths, auth & security commands
+    sub.add_parser("paths", parents=[shared], help="Print resolved credentials and private vault paths")
+    sub.add_parser("auth-garmin", parents=[shared], help="Interactive local Garmin Connect login (password hidden)")
+
+    p_strava = sub.add_parser("auth-strava", parents=[shared], help="Interactive Strava OAuth (supports friend handoff)")
+    p_strava.add_argument(
+        "--auth-url-only",
+        action="store_true",
+        help="Print a zero-secret Strava authorization URL to send to a coached friend",
+    )
+    p_strava.add_argument("--redirect-uri", default="http://localhost/exchange_token")
+
+    sub.add_parser(
+        "auth-intervals",
+        parents=[shared],
+        help="Store Intervals.icu API key locally (enables auto-sync to Apple Watch via Watchletic / Companion)",
+    )
+
+    p_ing = sub.add_parser(
+        "ingest-token",
+        parents=[shared],
+        help="Safely ingest an OAuth token JSON into isolated chmod-600 storage and shred the source file",
+    )
+    p_ing.add_argument("--provider", choices=["garmin", "strava", "intervals"], required=True)
+    p_ing.add_argument("--from-file", default=None, help="Path to temporary token JSON file")
+    p_ing.add_argument("--stdin", action="store_true", help="Read token JSON from stdin (never touches temp file)")
+    p_ing.add_argument("--keep-source", action="store_true", help="Do not shred/delete --from-file after ingestion")
+
+    p_doc = sub.add_parser("doctor", help="Audit credential isolation, permissions, and scan repo for stray secrets")
+    p_doc.add_argument("--repo-dir", default=".", help="Repository path to scan (default: current directory)")
+    p_doc.add_argument(
+        "--install-git-hook",
+        action="store_true",
+        help="Install local .git/hooks/pre-commit guard blocking tokens & personal exports",
+    )
+
+    # Telemetry commands
+    p_sync = sub.add_parser("recent", parents=[shared], help="Fetch recent runs (Garmin, Strava, or Apple Health)")
     p_sync.add_argument("--limit", type=int, default=10)
-    p_sync.add_argument("--save", action="store_true", help="Save recent activities JSON into UNPACER_VAULT_DIR")
+    p_sync.add_argument("--source", choices=["auto", "garmin", "strava", "apple_health"], default="auto")
+    p_sync.add_argument("--save", action="store_true", help="Save recent activities JSON into the athlete's vault")
 
-    p_up = sub.add_parser("upload-interval", help="Upload Final Surge style interval workout to Garmin Connect")
+    sub.add_parser("shoes", parents=[shared], help="List Strava shoe rotation mileage for Garmin or Apple Watch athletes")
+
+    p_ah = sub.add_parser(
+        "import-apple-health",
+        parents=[shared],
+        help="Stream-parse Apple Health export.zip or export.xml into the athlete's private vault",
+    )
+    p_ah.add_argument("--file", required=True, help="Path to Apple Health export.zip or export.xml")
+    p_ah.add_argument("--days", type=int, default=365, help="Lookback window in days (0 = all history)")
+
+    # Running workout commands (Garmin + Apple Watch + Intervals.icu)
+    p_up = sub.add_parser(
+        "upload-interval",
+        parents=[shared],
+        help="Build & upload Final Surge interval workout (Garmin Connect and/or Apple Watch .workout)",
+    )
     p_up.add_argument("--name", required=True, help="Workout name, e.g. '4x2km/2min'")
     p_up.add_argument("--desc", required=True, help="Full multi-line workout description")
     p_up.add_argument("--reps", type=int, required=True)
     p_up.add_argument("--rep-type", choices=["distance", "time"], default="distance")
     p_up.add_argument("--rep-val", type=float, required=True, help="Meters (if distance) or seconds (if time)")
-    p_up.add_argument("--pace-fast", required=True, help="Fastest target pace M:SS, e.g. 3:55")
-    p_up.add_argument("--pace-slow", required=True, help="Slowest target pace M:SS, e.g. 4:05")
+    p_up.add_argument("--pace-fast", default=None, help="Fastest target pace M:SS, e.g. 3:55")
+    p_up.add_argument("--pace-slow", default=None, help="Slowest target pace M:SS, e.g. 4:00")
+    p_up.add_argument("--hr-zone", type=int, default=None, help="Optional HR Zone (1..5) instead of pace")
     p_up.add_argument("--rest-type", choices=["time", "distance"], default="time")
     p_up.add_argument("--rest-val", type=float, default=120.0, help="Seconds (if time) or meters (if distance)")
+    p_up.add_argument("--warmup-hr-zone", type=int, default=None)
+    p_up.add_argument("--cooldown-hr-zone", type=int, default=None)
     p_up.add_argument("--schedule-date", help="Optional YYYY-MM-DD date to schedule on Garmin Calendar")
+    p_up.add_argument("--apple-out", default=None, help="Also export binary Apple Watch .workout file to this path")
+    p_up.add_argument("--out", default=None, help="Optional path to save Garmin JSON payload")
+    p_up.add_argument("--dry-run", action="store_true", help="Build locally without uploading to Garmin Connect")
 
-    p_json = sub.add_parser("upload-json", help="Upload custom multi-step Run or Strength workout JSON file and optionally schedule")
+    p_aw = sub.add_parser(
+        "export-apple-workout",
+        parents=[shared],
+        help="Export a native Apple Watch .workout binary (from CLI interval flags or a Garmin workout JSON)",
+    )
+    p_aw.add_argument("--from-garmin-json", default=None, help="Convert an existing Unpacer Garmin workout JSON")
+    p_aw.add_argument("--name", default=None, help="Workout display name (when building from flags)")
+    p_aw.add_argument("--desc", default="Structured Unpacer running workout")
+    p_aw.add_argument("--reps", type=int, default=4)
+    p_aw.add_argument("--rep-type", choices=["distance", "time"], default="distance")
+    p_aw.add_argument("--rep-val", type=float, default=1000.0)
+    p_aw.add_argument("--pace-fast", default=None)
+    p_aw.add_argument("--pace-slow", default=None)
+    p_aw.add_argument("--hr-zone", type=int, default=None)
+    p_aw.add_argument("--rest-type", choices=["time", "distance"], default="time")
+    p_aw.add_argument("--rest-val", type=float, default=120.0)
+    p_aw.add_argument("--warmup-hr-zone", type=int, default=None)
+    p_aw.add_argument("--cooldown-hr-zone", type=int, default=None)
+    p_aw.add_argument("--activity", default=None, help="Optional Apple ActivityType override (e.g. running, mindAndBody)")
+    p_aw.add_argument("--location", choices=["outdoor", "indoor"], default=None)
+    p_aw.add_argument("--out", default=None, help="Output .workout path (defaults to athlete vault/workouts/)")
+    p_aw.add_argument("--write-json", action="store_true", help="Also write sidecar .workout.json")
+
+    p_int = sub.add_parser(
+        "push-intervals",
+        parents=[shared],
+        help="Schedule a structured running workout on Intervals.icu (auto-syncs to Apple Watch via Watchletic/Companion)",
+    )
+    p_int.add_argument("--from-garmin-json", required=True, help="Unpacer Garmin workout JSON file")
+    p_int.add_argument("--schedule-date", required=True, help="YYYY-MM-DD calendar date")
+    p_int.add_argument("--dry-run", action="store_true", help="Print formatted Intervals.icu text without uploading")
+
+    # Phone-free Meditation & Breathwork command (Garmin Yoga mode + Apple Watch .workout)
+    p_med = sub.add_parser(
+        "upload-meditation",
+        parents=[shared],
+        help="Build & push phone-free haptic meditation or Wim Hof breathwork to Garmin (sportTypeId: 7) and/or Apple Watch",
+    )
+    p_med.add_argument(
+        "--preset",
+        choices=["lobby-reset", "waking-up", "nsdr", "wim-hof", "box", "4-7-8", "coherence", "custom"],
+        default="lobby-reset",
+        help="Meditation or breathwork protocol preset",
+    )
+    p_med.add_argument("--name", default=None, help="Optional custom workout title")
+    p_med.add_argument("--duration-min", type=int, default=10, help="Duration in minutes (for timed presets)")
+    p_med.add_argument(
+        "--style",
+        choices=["open-awareness", "breath", "headless", "body-scan", "race-calm"],
+        default="open-awareness",
+        help="Sub-style for --preset waking-up",
+    )
+    p_med.add_argument("--rounds", type=int, default=3, help="Number of rounds for --preset wim-hof")
+    p_med.add_argument("--breaths-sec", type=int, default=90, help="Seconds for ~30-40 breaths in --preset wim-hof")
+    p_med.add_argument(
+        "--open-breaths",
+        action="store_true",
+        help="Use LAP button instead of timer for Wim Hof breathing phase too",
+    )
+    p_med.add_argument("--recovery-sec", type=int, default=15, help="Recovery inhale hold seconds for --preset wim-hof")
+    p_med.add_argument(
+        "--custom-steps",
+        default=None,
+        help="For --preset custom: comma-separated 'Label:seconds|lap', e.g. 'Settle:60,Open Awareness:300,Close:60'",
+    )
+    p_med.add_argument("--schedule-date", default=None, help="Optional YYYY-MM-DD date to schedule on Garmin Calendar")
+    p_med.add_argument("--out", default=None, help="Optional path to save Garmin Yoga JSON payload")
+    p_med.add_argument("--apple-out", default=None, help="Optional path to export Apple Watch .workout file")
+    p_med.add_argument("--apple-only", action="store_true", help="Export Apple Watch .workout only (skip Garmin upload)")
+    p_med.add_argument("--dry-run", action="store_true", help="Build & inspect locally without uploading to Garmin")
+
+    # Existing Garmin utility commands
+    p_json = sub.add_parser("upload-json", parents=[shared], help="Upload custom Run/Strength/Yoga JSON to Garmin")
     p_json.add_argument("--file", required=True)
     p_json.add_argument("--schedule-date", help="Optional YYYY-MM-DD date to schedule on Garmin Calendar")
 
-    p_sched = sub.add_parser("schedule-id", help="Schedule an existing Garmin workout ID (Run or Strength) onto YYYY-MM-DD")
+    p_sched = sub.add_parser("schedule-id", parents=[shared], help="Schedule existing Garmin workout ID onto YYYY-MM-DD")
     p_sched.add_argument("--workout-id", type=int, required=True)
     p_sched.add_argument("--date", required=True, help="YYYY-MM-DD")
 
-    p_routes = sub.add_parser("routes", help="List Strava saved routes (and GPX profile) + Garmin synced courses")
-    p_routes.add_argument("--export-gpx-id", help="Optional Strava route ID to download GPX elevation profile into UNPACER_VAULT_DIR")
+    p_routes = sub.add_parser("routes", parents=[shared], help="List Strava saved routes + Garmin synced courses")
+    p_routes.add_argument("--export-gpx-id", help="Optional Strava route ID to download GPX into athlete vault")
 
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
     args = parser.parse_args()
 
+    # Handle athlete registry management commands first
+    if args.cmd == "athlete":
+        reg = load_athletes_registry()
+        if args.athlete_cmd == "add":
+            slug = validate_slug(args.slug)
+            reg["athletes"][slug] = {
+                "display_name": args.name or slug.title(),
+                "watch": args.watch,
+                "season_year": args.year,
+                "vault_dir": args.vault_dir,
+            }
+            if args.default or not reg.get("default"):
+                reg["default"] = slug
+            save_athletes_registry(reg)
+            ctx = resolve_athlete_context(slug)
+            ensure_private_dir(ctx["cred_dir"])
+            print(
+                f"Registered athlete [{slug}] (watch={args.watch}, default={reg['default'] == slug})\n"
+                f"  Isolated creds: {ctx['cred_dir']}\n"
+                f"  Private vault:  {ctx['vault_dir']}"
+            )
+            return
+        if args.athlete_cmd == "default":
+            slug = validate_slug(args.slug)
+            if slug not in reg["athletes"]:
+                sys.exit(f"Athlete '{slug}' is not registered. Run: athlete add {slug}")
+            reg["default"] = slug
+            save_athletes_registry(reg)
+            print(f"Default athlete set to [{slug}].")
+            return
+        if args.athlete_cmd == "list":
+            if not reg["athletes"]:
+                print("No multi-athlete profiles registered yet (using legacy default credentials).")
+                print("Add one with: python3 scripts/unpacer_cli.py athlete add <slug> --watch garmin|apple_watch")
+                return
+            print(f"Registry: {ATHLETES_REGISTRY}")
+            for slug, info in reg["athletes"].items():
+                ctx = resolve_athlete_context(slug)
+                star = "*" if reg.get("default") == slug else " "
+                g = "garmin" if os.path.exists(ctx["garmin_tokens"]) else "-"
+                s = "strava" if os.path.exists(ctx["strava_tokens"]) else "-"
+                i = "intervals" if os.path.exists(ctx["intervals_tokens"]) else "-"
+                ah = "apple_health" if os.path.exists(os.path.join(ctx["vault_dir"], "apple_health_summary.json")) else "-"
+                print(
+                    f" {star} {slug:<14} | watch={info.get('watch', 'garmin'):<11} | "
+                    f"tokens=[{g},{s},{i},{ah}] | vault={ctx['vault_dir']}"
+                )
+            return
+
+    if args.cmd == "doctor":
+        sys.exit(run_doctor(args.repo_dir, args.install_git_hook))
+
+    ctx = resolve_athlete_context(getattr(args, "athlete", None))
+
     if args.cmd == "paths":
-        print(f"CRED_DIR:      {CRED_DIR} (exists={os.path.exists(CRED_DIR)})")
-        print(f"GARMIN_TOKENS: {GARMIN_TOKENS} (exists={os.path.exists(GARMIN_TOKENS)})")
-        print(f"STRAVA_TOKENS: {STRAVA_TOKENS} (exists={os.path.exists(STRAVA_TOKENS)})")
-        print(f"VAULT_DIR:     {VAULT_DIR} (exists={os.path.exists(VAULT_DIR)})")
-        return
-    if args.cmd == "auth-garmin":
-        auth_garmin()
-        return
-    if args.cmd == "auth-strava":
-        auth_strava()
+        print(f"ATHLETE:          {ctx['slug']} (watch={ctx['watch']}, legacy={ctx['legacy']})")
+        print(f"CRED_DIR:         {ctx['cred_dir']} (exists={os.path.exists(ctx['cred_dir'])})")
+        print(f"GARMIN_TOKENS:    {ctx['garmin_tokens']} (exists={os.path.exists(ctx['garmin_tokens'])})")
+        print(f"STRAVA_TOKENS:    {ctx['strava_tokens']} (exists={os.path.exists(ctx['strava_tokens'])})")
+        print(f"INTERVALS_TOKENS: {ctx['intervals_tokens']} (exists={os.path.exists(ctx['intervals_tokens'])})")
+        print(f"VAULT_DIR:        {ctx['vault_dir']} (exists={os.path.exists(ctx['vault_dir'])})")
         return
 
-    api = get_garmin_client()
+    if args.cmd == "auth-garmin":
+        auth_garmin(ctx)
+        return
+
+    if args.cmd == "auth-strava":
+        auth_strava(ctx, auth_url_only=args.auth_url_only, redirect_uri=args.redirect_uri)
+        return
+
+    if args.cmd == "auth-intervals":
+        auth_intervals(ctx)
+        return
+
+    if args.cmd == "ingest-token":
+        ingest_token(ctx, args.provider, args.from_file, args.stdin, args.keep_source)
+        return
+
+    if args.cmd == "import-apple-health":
+        summary = parse_apple_health_export(os.path.expanduser(args.file), days=args.days)
+        os.makedirs(ctx["vault_dir"], exist_ok=True)
+        out_path = os.path.join(ctx["vault_dir"], "apple_health_summary.json")
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump(summary, fh, indent=2)
+        s = summary["summary"]
+        print(f"Imported Apple Health for [{ctx['slug']}] -> {out_path}")
+        print(
+            f"  Workouts: {s['total_workouts']} | Runs: {s['total_runs']} | "
+            f"Avg: {s['avg_weekly_km']} km/wk ({s['avg_runs_per_week']} runs/wk) | "
+            f"Longest: {s['longest_run_km']} km | Mindful sessions: {s['mindful_sessions']}"
+        )
+        print(
+            f"  Latest vitals: RHR={s['latest_rhr_bpm']} bpm | "
+            f"HRV(SDNN)={s['latest_hrv_sdnn_ms']} ms | VO2max={s['latest_vo2max']}"
+        )
+        return
+
+    if args.cmd == "shoes":
+        requests = _require_requests()
+        token = get_strava_token(ctx)
+        resp = requests.get(
+            "https://www.strava.com/api/v3/athlete",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        shoes = resp.json().get("shoes") or []
+        print(f"=== Strava Shoe Rotation [{ctx['slug']}] ({len(shoes)}) ===")
+        for sh in sorted(shoes, key=lambda x: x.get("distance", 0), reverse=True):
+            km = (sh.get("distance") or 0) / 1000.0
+            flag = " [PRIMARY]" if sh.get("primary") else ""
+            retired = " [RETIRED]" if sh.get("retired") else ""
+            print(f"  {sh.get('name'):<36} | {km:6.1f} km{flag}{retired}")
+        return
 
     if args.cmd == "recent":
+        source = args.source
+        if source == "auto":
+            if ctx["watch"] == "garmin" and os.path.exists(ctx["garmin_tokens"]):
+                source = "garmin"
+            elif os.path.exists(ctx["strava_tokens"]):
+                source = "strava"
+            elif os.path.exists(os.path.join(ctx["vault_dir"], "apple_health_summary.json")):
+                source = "apple_health"
+            elif os.path.exists(ctx["garmin_tokens"]):
+                source = "garmin"
+            else:
+                sys.exit(
+                    f"No telemetry source connected for [{ctx['slug']}]. "
+                    "Connect Garmin (auth-garmin), Strava (auth-strava), or import Apple Health (import-apple-health)."
+                )
+        if source == "strava":
+            _fetch_recent_strava(ctx, args.limit, args.save)
+            return
+        if source == "apple_health":
+            _fetch_recent_apple_health(ctx, args.limit)
+            return
+        api = get_garmin_client(ctx)
         acts = api.get_activities(0, args.limit)
+        print(f"=== Recent Garmin Activities [{ctx['slug']}] ({len(acts)}) ===")
         for a in acts:
             dist_km = (a.get("distance") or 0) / 1000.0
             dur_s = a.get("duration") or 0
-            print(f"{a.get('startTimeLocal')} | ID {a.get('activityId')} | {a.get('activityName')} | {dist_km:.2f} km | {dur_s/60:.1f} min | HR {a.get('averageHR')}")
+            print(
+                f"{a.get('startTimeLocal')} | ID {a.get('activityId')} | {a.get('activityName')} | "
+                f"{dist_km:.2f} km | {dur_s/60:.1f} min | HR {a.get('averageHR')}"
+            )
         if args.save:
-            os.makedirs(VAULT_DIR, exist_ok=True)
-            out_path = os.path.join(VAULT_DIR, "recent_garmin_activities.json")
-            with open(out_path, "w") as f:
-                json.dump(acts, f, indent=2)
-            print(f"Saved {len(acts)} activities to {out_path}")
-    elif args.cmd == "routes":
-        token = get_strava_token()
-        headers = {"Authorization": f"Bearer {token}"}
-        r = requests.get("https://www.strava.com/api/v3/athlete/routes?per_page=30", headers=headers, timeout=15)
-        r.raise_for_status()
-        print("=== Strava Saved Routes ===")
-        for rt in r.json():
-            print(f"Strava Route {rt.get('id_str')} | {rt.get('name')} | {rt.get('distance',0)/1000.0:.2f} km | +{rt.get('elevation_gain',0):.0f}m | Starred: {rt.get('starred')}")
-        if args.export_gpx_id:
-            rg = requests.get(f"https://www.strava.com/api/v3/routes/{args.export_gpx_id}/export_gpx", headers=headers, timeout=15)
-            rg.raise_for_status()
-            os.makedirs(VAULT_DIR, exist_ok=True)
-            out_path = os.path.join(VAULT_DIR, f"strava_route_{args.export_gpx_id}.gpx")
-            with open(out_path, "w") as f:
-                f.write(rg.text)
-            print(f"Saved GPX ({len(rg.text)} bytes) to {out_path}")
-        courses = api.connectapi("/course-service/course")
-        if isinstance(courses, list):
-            print(f"=== Garmin Synced Courses ({len(courses)} total, top 10) ===")
-            for c in courses[:10]:
-                print(f"Garmin Course {c.get('courseId')} | {c.get('courseName')}")
-    elif args.cmd == "upload-interval":
+            os.makedirs(ctx["vault_dir"], exist_ok=True)
+            out_path = os.path.join(ctx["vault_dir"], "recent_garmin_activities.json")
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump(acts, fh, indent=2)
+            print(f"Saved {len(acts)} Garmin activities to {out_path}")
+        return
+
+    if args.cmd == "export-apple-workout":
+        if args.from_garmin_json:
+            with open(args.from_garmin_json, "r", encoding="utf-8") as fh:
+                gpayload = json.load(fh)
+        else:
+            if not args.name:
+                sys.exit("Provide either --from-garmin-json FILE or --name + interval flags.")
+            if not (args.hr_zone or (args.pace_fast and args.pace_slow)):
+                sys.exit("Provide either --pace-fast & --pace-slow or --hr-zone.")
+            gpayload = build_finalsurge_interval_workout(
+                name=args.name,
+                description=args.desc,
+                reps=args.reps,
+                rep_cond_key=args.rep_type,
+                rep_cond_val=args.rep_val,
+                pace_fast=args.pace_fast,
+                pace_slow=args.pace_slow,
+                hr_zone=args.hr_zone,
+                rest_cond_key=args.rest_type,
+                rest_cond_val=args.rest_val,
+                wup_hr_zone=args.warmup_hr_zone,
+                cd_hr_zone=args.cooldown_hr_zone,
+            )
+        plan = garmin_workout_to_apple_plan(
+            gpayload,
+            activity_override=args.activity,
+            location_override=args.location,
+        )
+        out_path = args.out
+        if not out_path:
+            wslug = _slugify_filename(gpayload.get("workoutName") or "workout")
+            out_path = os.path.join(ctx["vault_dir"], "apple_workouts", f"{wslug}.workout")
+        saved = save_apple_workout(plan, out_path, also_write_json=args.write_json)
+        print(f"Exported Apple Watch .workout for [{ctx['slug']}] -> {saved} ({os.path.getsize(saved)} bytes)")
+        print("Share via AirDrop / iMessage / Telegram / Email to iPhone -> tap file -> Add to Workout.")
+        return
+
+    if args.cmd == "push-intervals":
+        with open(args.from_garmin_json, "r", encoding="utf-8") as fh:
+            gpayload = json.load(fh)
+        if args.dry_run:
+            print(format_intervals_icu_workout(gpayload))
+            return
+        _push_to_intervals(ctx, gpayload, args.schedule_date)
+        return
+
+    if args.cmd == "upload-meditation":
+        if args.preset == "lobby-reset":
+            payload = build_lobby_reset_workout(duration_min=args.duration_min, name=args.name)
+        elif args.preset == "waking-up":
+            payload = build_waking_up_style_workout(
+                duration_min=args.duration_min, style=args.style, name=args.name
+            )
+        elif args.preset == "nsdr":
+            payload = build_nsdr_workout(duration_min=args.duration_min, name=args.name)
+        elif args.preset == "wim-hof":
+            payload = build_wim_hof_workout(
+                rounds=args.rounds,
+                breaths_sec=args.breaths_sec,
+                open_breaths=args.open_breaths,
+                recovery_sec=args.recovery_sec,
+                name=args.name,
+            )
+        elif args.preset in ("box", "4-7-8", "coherence"):
+            payload = build_breath_cadence_workout(
+                pattern=args.preset, minutes=args.duration_min, name=args.name
+            )
+        elif args.preset == "custom":
+            if not args.custom_steps:
+                sys.exit("--custom-steps is required when --preset custom is selected.")
+            payload = build_custom_meditation_workout(
+                name=args.name or "Custom Guided Meditation",
+                steps_spec=args.custom_steps,
+            )
+        else:
+            sys.exit(f"Unsupported meditation preset: {args.preset}")
+
+        if args.out:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+            with open(args.out, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            print(f"Saved Garmin Yoga/Meditation JSON -> {args.out}")
+
+        if args.apple_out or args.apple_only:
+            apple_path = args.apple_out or os.path.join(
+                ctx["vault_dir"], "apple_workouts", f"{_slugify_filename(payload['workoutName'])}.workout"
+            )
+            plan = garmin_workout_to_apple_plan(payload, activity_override="mindAndBody", location_override="indoor")
+            save_apple_workout(plan, apple_path)
+            print(f"Exported Apple Watch Mind & Body .workout -> {apple_path} ({os.path.getsize(apple_path)} bytes)")
+
+        if args.dry_run or args.apple_only:
+            if args.dry_run and not args.out:
+                print(json.dumps(payload, indent=2))
+            return
+
+        api = get_garmin_client(ctx)
+        res = api.upload_workout(payload)
+        wid = res.get("workoutId")
+        print(f"Uploaded Meditation/Breathwork Workout ID: {wid} ({res.get('workoutName')}) [sportType=yoga]")
+        if args.schedule_date and wid:
+            sres = api.schedule_workout(wid, args.schedule_date)
+            print(f"Scheduled Workout {wid} on {args.schedule_date}: {sres}")
+        return
+
+    if args.cmd == "upload-interval":
+        if not (args.hr_zone or (args.pace_fast and args.pace_slow)):
+            sys.exit("Provide either --pace-fast & --pace-slow or --hr-zone.")
         payload = build_finalsurge_interval_workout(
             name=args.name,
             description=args.desc,
@@ -467,29 +1324,85 @@ def main():
             rep_cond_val=args.rep_val,
             pace_fast=args.pace_fast,
             pace_slow=args.pace_slow,
+            hr_zone=args.hr_zone,
             rest_cond_key=args.rest_type,
             rest_cond_val=args.rest_val,
+            wup_hr_zone=args.warmup_hr_zone,
+            cd_hr_zone=args.cooldown_hr_zone,
         )
+        if args.out:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+            with open(args.out, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            print(f"Saved Garmin JSON -> {args.out}")
+        if args.apple_out:
+            plan = garmin_workout_to_apple_plan(payload)
+            save_apple_workout(plan, args.apple_out)
+            print(f"Exported Apple Watch .workout -> {args.apple_out} ({os.path.getsize(args.apple_out)} bytes)")
+        if args.dry_run:
+            return
+        api = get_garmin_client(ctx)
         res = api.upload_workout(payload)
         wid = res.get("workoutId")
         print(f"Uploaded Workout ID: {wid} ({res.get('workoutName')})")
         if args.schedule_date and wid:
             sres = api.schedule_workout(wid, args.schedule_date)
             print(f"Scheduled Workout {wid} on {args.schedule_date}: {sres}")
-    elif args.cmd == "upload-json":
-        with open(args.file) as f:
-            payload = json.load(f)
+        return
+
+    if args.cmd == "routes":
+        requests = _require_requests()
+        if os.path.exists(ctx["strava_tokens"]):
+            token = get_strava_token(ctx)
+            headers = {"Authorization": f"Bearer {token}"}
+            r = requests.get("https://www.strava.com/api/v3/athlete/routes?per_page=30", headers=headers, timeout=15)
+            r.raise_for_status()
+            print(f"=== Strava Saved Routes [{ctx['slug']}] ===")
+            for rt in r.json():
+                print(
+                    f"Strava Route {rt.get('id_str')} | {rt.get('name')} | "
+                    f"{rt.get('distance', 0)/1000.0:.2f} km | +{rt.get('elevation_gain', 0):.0f}m | "
+                    f"Starred: {rt.get('starred')}"
+                )
+            if args.export_gpx_id:
+                rg = requests.get(
+                    f"https://www.strava.com/api/v3/routes/{args.export_gpx_id}/export_gpx",
+                    headers=headers,
+                    timeout=15,
+                )
+                rg.raise_for_status()
+                os.makedirs(ctx["vault_dir"], exist_ok=True)
+                out_path = os.path.join(ctx["vault_dir"], f"strava_route_{args.export_gpx_id}.gpx")
+                with open(out_path, "w", encoding="utf-8") as fh:
+                    fh.write(rg.text)
+                print(f"Saved GPX ({len(rg.text)} bytes) to {out_path}")
+        if os.path.exists(ctx["garmin_tokens"]):
+            api = get_garmin_client(ctx)
+            courses = api.connectapi("/course-service/course")
+            if isinstance(courses, list):
+                print(f"=== Garmin Synced Courses [{ctx['slug']}] ({len(courses)} total, top 10) ===")
+                for c in courses[:10]:
+                    print(f"Garmin Course {c.get('courseId')} | {c.get('courseName')}")
+        return
+
+    if args.cmd == "upload-json":
+        with open(args.file, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        api = get_garmin_client(ctx)
         res = api.upload_workout(payload)
         wid = res.get("workoutId")
         print(f"Uploaded Workout ID: {wid} ({res.get('workoutName')})")
         if args.schedule_date and wid:
             sres = api.schedule_workout(wid, args.schedule_date)
             print(f"Scheduled Workout {wid} on {args.schedule_date}: {sres}")
-    elif args.cmd == "schedule-id":
+        return
+
+    if args.cmd == "schedule-id":
+        api = get_garmin_client(ctx)
         sres = api.schedule_workout(args.workout_id, args.date)
         print(f"Scheduled Workout {args.workout_id} on {args.date}: {sres}")
+        return
 
 
 if __name__ == "__main__":
     main()
-

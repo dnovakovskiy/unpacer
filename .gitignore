@@ -1,18 +1,26 @@
 # Outbound Secrets & OAuth Tokens (NEVER COMMIT)
 *tokens*.json
 *credentials*
+athletes.json
+_strava_app.json
+intervals_tokens.json
 .env
 .env.*
 *.pem
 *.key
 
-# Personal Athlete Telemetry & Raw Data Vaults
+# Personal Athlete Telemetry, Apple Watch Exports & Raw Data Vaults
 *_vault/
+vault/
 *SOURCE_*.json
 *.tar.gz
 *.fit
 *.tcx
 *.gpx
+*.workout
+export.xml
+export_cda.xml
+apple_health*.zip
 strava_race_photos/
 
 # Python & Virtualenvs

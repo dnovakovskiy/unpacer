@@ -1,76 +1,64 @@
 ---
 name: unpacer
-description: Act as a full-stack AI running & strength coach (or human-coach co-pilot) backed by Garmin Connect & Strava telemetry: building adaptive macrocycles, auditing race forensics, and pushing one-press Garmin wrist workouts (pace/HR gauges + animated gym sets) and pre-race briefings.
+description: Act as a full-stack AI running, strength & mindfulness coach (or human-coach co-pilot) backed by Garmin Connect, Strava, and Apple Watch / Apple Health telemetry: coaching one or multiple athletes from a single instance, building adaptive macrocycles, auditing race forensics, and delivering one-press Garmin & Apple Watch workouts (pace/HR gauges, animated gym sets, and phone-free guided meditations).
 ---
-# Unpacer: Full-Stack AI Running & Strength Coach + One-Press Garmin Execution
+# Unpacer: Full-Stack AI Running, Strength & Mind Coach (Garmin + Apple Watch)
 
-`unpacer` operates in two seamless modes:
-- **Mode A (Autonomous AI Coach, default when the athlete has no human coach):** You *are* the athlete's primary coach and telemetry engineer. Audit their multi-year Garmin/Strava history and official chip times, diagnose physiological gaps (e.g., threshold vs. marathon durability, late-race stride decay), build and continuously adapt their Master Plan around travel/heat/cold/cycling events, prescribe weekly running & strength workouts, and push them directly to their Garmin watch.
-- **Mode B (Human-Coach Co-Pilot):** When the athlete also works with a human coach (via Telegram, WhatsApp, or Final Surge), translate the coach's prescribed workouts into crisp, single-gear Garmin watch gauges (`pace.zone` / `heart.rate.zone`), phone-free animated gym routines, and race-day pacing strategies.
+`unpacer` operates in two seamless modes (and supports managing multiple athletes from one agent instance via `--athlete <slug>`):
+- **Mode A (Autonomous AI Coach, default when the athlete has no human coach):** You *are* the athlete's primary coach and telemetry engineer. Audit their multi-year Garmin / Strava / Apple Health history and official chip times, diagnose physiological gaps, build and continuously adapt their Master Plan around travel/heat/cold/cycling events, prescribe weekly running, strength, and breathwork/meditation sessions, and deliver them straight to Garmin or Apple Watch.
+- **Mode B (Human-Coach Co-Pilot):** When the athlete also works with a human coach (via Telegram, WhatsApp, or Final Surge), translate the coach's prescribed workouts into crisp, single-gear watch gauges (`pace.zone` / `heart.rate.zone`), phone-free animated gym routines, native Apple Watch `.workout` files, and race-day pacing strategies.
 
 Use this skill whenever the athlete asks to:
 1. **Plan `X` weeks ahead (or a full-season macrocycle)** by combining:
-   - **Wearables Forensics (Garmin Connect & Strava today; Apple Watch future):** Current fitness (`VDOT`, `LTHR`), historical weekly volume habits (`runs/wk`, long-run depth), and `1 km` split durability.
+   - **Wearables Forensics (Garmin Connect, Strava, and Apple Health `export.zip`/`export.xml`):** Current fitness (`VDOT`, `LTHR`), historical weekly volume habits (`runs/wk`, long-run depth), RHR/HRV trends, and `1 km` split durability.
    - **Human Schedule & Race Inputs:** Target A/B/C races (with waitlist/ballot branches), course profiles, travel/heat/cold expeditions, and cross-training events.
-   - **Subjective Post-Race / Workout Debriefs ("How It Felt"):** First-person reflections on breathing, legs/quads, GI/fueling, caffeine, and race-day friction, stored in a living *Race Memories & Lessons Playbook*.
-2. Sync or analyze **Garmin Connect** & **Strava** running, cycling, or strength telemetry.
-3. **Design and push** weekly running & strength workouts, OR convert a human coach's note into a **one-press structured Garmin workout** (running intervals, HR-zone runs, multi-gear race pacers, or phone-free animated gym workouts).
-4. Audit official race chip times (from Strava race photos), shoe rotation mileage, `VDOT` vs. `VO₂max`, or late-race biomechanics (`cadence`, `stride length`, `GCT`).
-5. Generate interactive visual readiness blueprints, `X`-week plan roadmaps, or pre-race briefing cards.
+   - **Subjective Post-Race / Workout Debriefs ("How It Felt"):** First-person reflections on breathing, legs/quads, GI/fueling, caffeine, and race-day friction, stored in each athlete's living *Race Memories & Lessons Playbook*.
+2. Sync or analyze **Garmin Connect**, **Strava**, or **Apple Health** telemetry for one or multiple athletes (`--athlete <slug>`).
+3. **Design and deliver** weekly running & strength workouts to Garmin (`upload-interval`, `upload-json`) or Apple Watch (`export-apple-workout`, `push-intervals`).
+4. **Program phone-free guided meditations & breathwork** (`upload-meditation`) onto Garmin (`sportTypeId: 7` Yoga mode) and Apple Watch (`mindAndBody`) with gentle haptic cues (`lobby-reset`, `waking-up`, `nsdr`, `box`, `4-7-8`, `coherence`, or open-retention `wim-hof`).
+5. Audit official race chip times (from Strava race photos), shoe rotation mileage (`shoes`), `VDOT` vs. `VO2max`, or late-race biomechanics (`cadence`, `stride length`, `GCT`).
 
 ---
 
-## 1. Privacy Boundary, Private Vault & Credentials Setup
+## 1. Privacy Boundary, Multi-Athlete Isolation & Hardened Token Ingestion
 
-1. **Public Repo (`dnovakovskiy/unpacer`):** Engine, skills, and CLI only. Never commit personal athlete plans, telemetry JSONs, or OAuth tokens.
-2. **OAuth Credentials (Strictly Local-Only):** `scripts/unpacer_cli.py` reads OAuth tokens from `$UNPACER_CRED_DIR` (defaults to `~/.unpacer/credentials/`, `chmod 700`, with automatic fallback to `/home/antigravity/.gemini/jetski/credentials/` in Antigravity VMs). Never sync credentials to Git or Drive:
-   * `garmin_tokens.json`: Garmin Connect OAuth1/OAuth2 session (`garminconnect==0.3.2`).
-   * `strava_tokens.json`: Strava OAuth (`client_id`, `client_secret`, `refresh_token`, `access_token`, `expires_at`; auto-refreshes within 5 min of expiry).
-3. **Personal Athlete Vault (`<athlete>-running-<year>`):** Store the Master Plan, Race Playbook, telemetry cache, GPX files, and visuals in one private backend chosen by the athlete during onboarding:
-   * **(A) Local / iCloud / Obsidian Folder:** `~/.unpacer/vault/<athlete>-running-<year>/` (override via `$UNPACER_VAULT_DIR`).
-   * **(B) Private Google Drive + Docs:** Private Drive folder named `<athlete>-running-<year>`.
-   * **(C) Separate Private GitHub Repo:** Private repo named `<athlete>-running-<year>` cloned locally and pointed to by `$UNPACER_VAULT_DIR` (keeping OAuth credentials strictly outside the repo).
-
-If `.venv` or `/tmp/venv` is missing, bootstrap in `<1s`:
+1. **Public Repo (`dnovakovskiy/unpacer`):** Engine, skills, and CLI only. Never commit personal athlete plans, telemetry JSONs, `.workout` exports, or OAuth tokens.
+2. **Per-Athlete Local-Only Credentials (`~/.unpacer/credentials/<slug>/`, `chmod 700`):**
+   * Registry at `~/.unpacer/athletes.json` (`chmod 600`) tracks registered athletes (`garmin` or `apple_watch`) and their private vaults (`<slug>-running-<year>`).
+   * CLI enforces `assert_outside_git_repo()` before writing any token and writes files atomically with `chmod 600`.
+   * Token files per athlete: `garmin_tokens.json`, `strava_tokens.json` (auto-refreshing within 5 min of expiry), and optional `intervals_tokens.json`.
+   * Shared Strava app config (`~/.unpacer/credentials/_strava_app.json`, `chmod 600`) enables **zero-secret friend handoff**: run `auth-strava --athlete <friend> --auth-url-only`, send the friend the standard Strava OAuth URL (no client secret or password exposed), and exchange their one-time redirect `code` via `auth-strava --athlete <friend> --exchange-code <CODE>`.
+   * For cloud/VM token handoff, use `ingest-token --athlete <slug> --provider garmin|strava|intervals --from-file <tmp> --shred-source` (or `--stdin`): validates JSON, strips any accidental `password` keys, saves `0600`, and overwrites + deletes the staging file.
+3. **Audit Anytime:** `python3 scripts/unpacer_cli.py doctor --repo-dir .` (add `--install-git-hook` to install a local pre-commit secret guard).
+4. **Python Runtime:** Apple Watch `.workout` export, Apple Health `export.zip` parsing, meditation builder, and `doctor` use Python 3 stdlib only. For Garmin/Strava network sync, bootstrap in `<1s`:
 ```bash
 uv venv /tmp/venv && uv pip install --python /tmp/venv/bin/python "garminconnect==0.3.2" curl-cffi requests
 ```
 
-Verify active credential and vault paths or run one-time local OAuth login (password hidden, never saved):
-```bash
-/tmp/venv/bin/python scripts/unpacer_cli.py paths
-/tmp/venv/bin/python scripts/unpacer_cli.py auth-garmin
-/tmp/venv/bin/python scripts/unpacer_cli.py auth-strava
-```
-
 ---
 
-## 2. Core Engineering Rules for Garmin Watch Workouts
+## 2. Core Engineering Rules for Watch Workouts
 
-### A. Running Workouts (`sportTypeId: 1`, `sportTypeKey: "running"`)
-1. **Never Leave a Step on `no.target` if the Athlete Wants the Gauge Screen:**
+### A. Running Workouts (Garmin `sportTypeId: 1` & Apple Watch `.workout`)
+1. **Never Leave a Step on `no.target` on Garmin if the Athlete Wants the Gauge Screen:**
    - Garmin watches (Fenix 7/8, Forerunner 265/965, Epix) **only** insert the dynamic semicircular **Workout Gauge Screen** for steps that have a `targetType` defined (`pace.zone` `workoutTargetTypeId: 6` or `heart.rate.zone` `workoutTargetTypeId: 4`).
    - For **Step 1 (`warmup` on `lap.button`)**, always include a wide easy gauge (`pace_fast="4:45"`, `pace_slow="5:25"` or `hr_zone=2`) so the watch displays live pace/HR while the athlete completes warmup + drills + strides before pressing `LAP` to start Rep 1.
-   - For **Strides (`20–30s`)**, use `pace_fast="3:30"`, `pace_slow="4:05"` to absorb 3–5s of initial GPS lag.
-2. **Crisp `6–7 sec/km` Single-Regime Pace Bands + GPS Tangent Offset:**
-   - Never program wide `15–20 sec/km` interval or race bands that straddle lactate threshold. Keep active bands **`5–7 sec/km` wide** so every step represents a single unmistakable physiological gear.
-   - For road races, program watch `pace.zone` bands **`2–3 sec/km` faster** than target official chip pace to absorb `+0.6% to +1.5%` GPS tangent/weaving distance.
+   - For **Strides (`20-30s`)**, use `pace_fast="3:30"`, `pace_slow="4:05"` to absorb 3-5s of initial GPS lag.
+2. **Crisp `6-7 sec/km` Single-Regime Pace Bands + GPS Tangent Offset:**
+   - Never program wide `15-20 sec/km` interval or race bands that straddle lactate threshold. Keep active bands **`5-7 sec/km` wide** so every step represents a single unmistakable physiological gear.
+   - For road races, program watch `pace.zone` bands **`2-3 sec/km` faster** than target official chip pace to absorb `+0.6% to +1.5%` GPS tangent/weaving distance.
 3. **When to Use `heart.rate.zone` (`zoneNumber: 1..5`) vs. `pace.zone`:**
    - Use **`heart.rate.zone`** (`zoneNumber: 2` for easy, `zoneNumber: 3` for hilly steady long runs, `zoneNumber: 4` for threshold fartleks) in **tropical heat (`>24°C`)**, **altitude (`>1,500m`)**, or **post-flight recovery**.
    - Use **`pace.zone`** (`targetValueOne` = faster bound in `m/s`, `targetValueTwo` = slower bound in `m/s`) for track/road intervals, strides, flat goal-pace blocks, and multi-gear terrain race pacers.
+4. **Native Apple Watch Export (`scripts/apple_workout.py`):**
+   - `export-apple-workout` encodes any interval spec or Garmin JSON (including multi-gear race pacers) into a native Apple `WorkoutKit` binary `.workout` file (`SpeedRangeAlert`, `HeartRateZoneAlert`, `OpenGoal`, `IntervalBlock`).
+   - Share the `.workout` file via AirDrop, iMessage, Telegram, WhatsApp, or Email to the runner's iPhone -> tap file -> **Add to Workout** -> syncs directly to the Apple Watch Workout app.
 
-### B. Phone-Free Animated Strength Workouts (`sportTypeId: 5`, `sportTypeKey: "strength_training"`)
-To let the athlete train in open gym without opening YouTube or their phone:
+### B. Phone-Free Animated Strength Workouts (Garmin `sportTypeId: 5`)
 1. Set top-level and segment `sportType` to `{"sportTypeId": 5, "sportTypeKey": "strength_training", "displayOrder": 5}`.
-2. Wrap each exercise in a `RepeatGroupDTO` (`numberOfIterations: sets`) containing:
-   - **Active Exercise Step (`interval`, `stepTypeId: 3`):**
-     - `endCondition`: `reps` (`conditionTypeId: 10`, `displayable: True`) or `time` (`conditionTypeId: 2`, seconds).
-     - `category` + `exerciseName`: Must use **validated Garmin animation enums** (see below) so the watch plays the built-in 3D muscle animation on the wrist.
-     - `weightValue`: Starting load in `kg` with `weightUnit: {"unitId": 8, "unitKey": "kilogram", "factor": 1000.0}`.
-     - `description`: Short 1-line posture/tempo coaching cue (e.g., `"3s down, 1s pause, drive through big toe"`).
-   - **Rest Step (`rest`, `stepTypeId: 5`):** `time` (`conditionTypeId: 2`, `45–75s`).
+2. Wrap each exercise in a `RepeatGroupDTO` (`numberOfIterations: sets`) containing an active `interval` step (`reps` `conditionTypeId: 10` or `time`, `weightValue` in `kg` with `unitId: 8, factor: 1000.0`, concise `description`) and a timed `rest` step (`45-75s`).
+3. Use only **validated Garmin animation enums**:
 
-#### Validated Runner Strength Animation Enums (Verified on Fenix 8 Pro)
 | Exercise | `category` | `exerciseName` |
 | :--- | :--- | :--- |
 | Seated Bent-Knee DB Calf Raise (Soleus) | `CALF_RAISE` | `SEATED_DUMBBELL_TOE_RAISE` |
@@ -84,29 +72,55 @@ To let the athlete train in open gym without opening YouTube or their phone:
 | Side / Copenhagen Plank | `PLANK` | `SIDE_PLANK` |
 | Alternating Dead Bug | `HIP_STABILITY` | `DEAD_BUG` |
 
+### C. Phone-Free Guided Meditation & Breathwork (Garmin `sportTypeId: 7` & Apple `mindAndBody`)
+Garmin Connect's workout API does not expose `meditation` or `breathwork`, so Unpacer delivers silent haptic-guided sessions via `sportTypeId: 7` (`yoga`, `category: None`, `exerciseName: None`, `targetType: no.target`) and mirrors them to Apple Watch `mindAndBody` `.workout` files:
+- **`lobby-reset`:** Simple `10m` seated hotel-lobby / chair downshift (settle -> 4s/6s exhale -> open awareness -> stillness -> return).
+- **`waking-up`:** Non-dual / Vipassana haptic-phase styles (`open-awareness`, `breath`, `headless`, `body-scan`, `race-calm`).
+- **`nsdr`:** `12m` Non-Sleep Deep Rest downshift for post-long-run or travel recovery.
+- **`wim-hof`:** `N` rounds of rhythmic breathing (`90s` or `--open-breaths`) -> **open `lap.button` exhale retention hold** (logs exact hold times per round) -> `15s` full-inhale recovery hold.
+- **`box` / `4-7-8` / `coherence`:** Multi-round haptic breath cadences.
+- **`custom`:** Arbitrary phase sequence via `--custom-steps "Settle:60,Breath:300,Hold:lap,Return:60"`.
+
 ---
 
 ## 3. CLI Usage Examples
 
 ```bash
-# Fetch recent Garmin activities
-/tmp/venv/bin/python scripts/unpacer_cli.py recent --limit 10
+# Multi-athlete setup & security audit
+python3 scripts/unpacer_cli.py athlete add alex --name "Alex" --platform garmin --year 2027 --set-default
+python3 scripts/unpacer_cli.py athlete add sam --name "Sam" --platform apple_watch --year 2027
+python3 scripts/unpacer_cli.py doctor --repo-dir .
 
-# Upload & schedule a standard interval workout
-/tmp/venv/bin/python scripts/unpacer_cli.py upload-interval \
+# Connect Apple Watch friend via zero-secret Strava handoff OR offline Apple Health export
+python3 scripts/unpacer_cli.py auth-strava --athlete sam --auth-url-only
+/tmp/venv/bin/python scripts/unpacer_cli.py auth-strava --athlete sam --exchange-code "<CODE>"
+python3 scripts/unpacer_cli.py import-apple-health --athlete sam --file /path/to/export.zip --days 365
+
+# Fetch recent activities & shoes (auto-selects Garmin, Strava, or Apple Health)
+/tmp/venv/bin/python scripts/unpacer_cli.py recent --athlete alex --limit 10
+/tmp/venv/bin/python scripts/unpacer_cli.py recent --athlete sam --limit 10
+/tmp/venv/bin/python scripts/unpacer_cli.py shoes --athlete sam
+
+# Upload & schedule a Garmin interval workout
+/tmp/venv/bin/python scripts/unpacer_cli.py upload-interval --athlete alex \
   --name "4x2km/2min" \
-  --desc $'W/up - 15min, easy\n\nDrills, dynamic w/up\n(https://youtube.com/shorts/HFVc139J8ME?si=debH58mKx8ewQUh4)\n\nStrides 3-4 x 60-80m\n\n4x2km/2min:\n2km - @3:55-4:00\n2min - easy jog\n\nC/d - 15min, very easy' \
+  --desc "W/up 15m + drills + strides, 4x2km @ 3:55-4:00/km (2m jog), C/d 15m" \
   --reps 4 --rep-type distance --rep-val 2000 \
   --pace-fast "3:55" --pace-slow "4:00" \
   --rest-type time --rest-val 120 \
   --schedule-date "2027-01-19"
 
-# Upload a custom multi-step Run Pacer or Strength JSON
-/tmp/venv/bin/python scripts/unpacer_cli.py upload-json \
-  --file examples/sample_strength_freegym_a.json \
-  --schedule-date "2026-11-20"
+# Export native Apple Watch .workout binary (from flags OR any Garmin JSON / race pacer)
+python3 scripts/unpacer_cli.py export-apple-workout --athlete sam \
+  --name "4x2km Threshold" --reps 4 --rep-type distance --rep-val 2000 \
+  --pace-fast "4:15" --pace-slow "4:20" --rest-type time --rest-val 120
 
-# Schedule an existing workout ID from the watch library onto a calendar date
-/tmp/venv/bin/python scripts/unpacer_cli.py schedule-id \
-  --workout-id 1762991701 --date "2026-11-20"
+# Upload phone-free meditation / breathwork to Garmin (+ optional Apple Watch export)
+/tmp/venv/bin/python scripts/unpacer_cli.py upload-meditation --athlete alex --preset lobby-reset --duration-min 10
+/tmp/venv/bin/python scripts/unpacer_cli.py upload-meditation --athlete alex --preset wim-hof --rounds 3
+python3 scripts/unpacer_cli.py upload-meditation --athlete sam --preset waking-up --style race-calm --apple-only
+
+# Upload custom multi-step Run Pacer or Strength JSON to Garmin
+/tmp/venv/bin/python scripts/unpacer_cli.py upload-json --athlete alex \
+  --file examples/sample_strength_freegym_a.json --schedule-date "2027-01-20"
 ```

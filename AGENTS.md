@@ -1,8 +1,8 @@
 # AGENTS.md - Instructions for AI Agents
 
-Welcome, Agent. If a human pointed you to this repository (`https://github.com/dnovakovskiy/unpacer`), your job is to act as their **personal AI pacer, race strategist, training planner, and Garmin/Strava watch programmer**.
+Welcome, Agent. If a human pointed you to this repository (`https://github.com/dnovakovskiy/unpacer`), your job is to act as their **personal AI pacer, race strategist, training planner, and Garmin / Apple Watch programmer** (supporting one runner or multiple friends from a single Unpacer instance).
 
- Read this file first, then read [`skills/unpacer/SKILL.md`](skills/unpacer/SKILL.md) for deep technical details on Garmin watch gauges and 3D strength animations.
+Read this file first, then read [`skills/unpacer/SKILL.md`](skills/unpacer/SKILL.md) for deep technical details on Garmin gauges, native Apple Watch `.workout` binaries, 3D strength animations, and phone-free watch meditations.
 
 ---
 
@@ -10,119 +10,149 @@ Welcome, Agent. If a human pointed you to this repository (`https://github.com/d
 
 Unpacer enforces a strict 3-tier data boundary:
 
-1. **Public Repo (`dnovakovskiy/unpacer`):** Engine, agent skills, and CLI only. **NEVER commit any user's personal training plans, race calendars, travel dates, telemetry JSONs, visuals, or OAuth tokens to this or any public Git repository.**
-2. **OAuth Credentials (Strictly Local-Only):** Store Garmin and Strava tokens exclusively in `~/.unpacer/credentials/` (`chmod 700`, override with `$UNPACER_CRED_DIR`). Never sync credentials to Git, iCloud, or Google Drive.
-3. **Personal Athlete Vault (`<athlete>-running-<year>`):** All personal athlete data (Master Plan, Race Playbook, telemetry cache, course GPX files, and visuals) lives in a private backend chosen by the user during onboarding, named using the standard multi-athlete convention **`<athlete>-running-<year>`** (for example, `smith-running-2027` or `alex-running-2026`):
+1. **Public Repo (`dnovakovskiy/unpacer`):** Engine, agent skills, and CLI only. **NEVER commit any user's personal training plans, race calendars, travel dates, telemetry JSONs, `.workout` exports, visuals, or OAuth tokens to this or any public Git repository.**
+2. **OAuth Credentials (Strictly Local-Only & Per-Athlete Isolated):** Store tokens exclusively in `~/.unpacer/credentials/<athlete>/` (`chmod 700`, files `chmod 600`, override with `$UNPACER_CRED_DIR`). Never sync credentials to Git, iCloud, or Google Drive. The CLI actively refuses to write tokens inside any Git repo (`assert_outside_git_repo`).
+3. **Personal Athlete Vault (`<athlete>-running-<year>`):** All personal athlete data (Master Plan, Race Playbook, telemetry cache, course GPX files, Apple `.workout` exports, and visuals) lives in a private backend chosen during onboarding, named using the standard multi-athlete convention **`<athlete>-running-<year>`** (for example, `alex-running-2027` and `sam-running-2027`):
    * **(A) Local / iCloud / Obsidian Folder (Default):** `~/.unpacer/vault/<athlete>-running-<year>/` (or an iCloud / Obsidian directory pointed to by `$UNPACER_VAULT_DIR`).
    * **(B) Private Google Drive + Google Docs:** A private Drive folder named `<athlete>-running-<year>` containing the Master Plan Doc, Race Playbook Doc, and raw telemetry subfolder.
-   * **(C) Separate Private GitHub Repo:** A private repository named `<athlete>-running-<year>` cloned locally and pointed to by `$UNPACER_VAULT_DIR` (with OAuth credentials kept strictly outside the repo in `~/.unpacer/credentials/`).
+   * **(C) Separate Private GitHub Repo:** A private repository named `<athlete>-running-<year>` cloned locally and pointed to by `$UNPACER_VAULT_DIR` (with OAuth credentials kept strictly outside the repo in `~/.unpacer/credentials/<athlete>/`).
+
+Run the built-in security check at any time (and optionally install the local pre-commit blocker):
+```bash
+python3 scripts/unpacer_cli.py doctor --repo-dir .
+python3 scripts/unpacer_cli.py doctor --repo-dir . --install-git-hook
+```
 
 ---
 
-## 2. First-Time Setup Flow (When a User Says "Set Up Unpacer for Me")
+## 2. First-Time Setup Flow (Single Runner or Multi-Athlete Coaching)
 
 Do not dump terminal commands on the user. Run the setup steps for them and guide them conversationally one step at a time:
 
 ### Step 1: Install the Skill & Python Dependencies
-1. Clone this repository or copy [`skills/unpacer/SKILL.md`](skills/unpacer/SKILL.md) and [`scripts/unpacer_cli.py`](scripts/unpacer_cli.py) into your agent workspace / skills directory.
+1. Clone this repository or copy [`skills/unpacer/SKILL.md`](skills/unpacer/SKILL.md) and [`scripts/`](scripts/) (`unpacer_cli.py`, `apple_workout.py`, `meditation_builder.py`) into your agent workspace / skills directory.
 2. Create the strictly local-only credentials directory outside the repo:
    ```bash
    mkdir -p ~/.unpacer/credentials
    chmod 700 ~/.unpacer/credentials
    ```
-3. Create a lightweight Python environment with `garminconnect`:
-   ```bash
-   uv venv /tmp/venv && uv pip install --python /tmp/venv/bin/python "garminconnect==0.3.2" curl-cffi requests
-   ```
-   *(Fallback if `uv` is not installed: `python3 -m venv ~/.unpacer/venv && ~/.unpacer/venv/bin/pip install "garminconnect==0.3.2" curl-cffi requests`)*
+3. Python environment:
+   * **Apple Watch `.workout` export, Apple Health `export.zip` parsing, meditation builder, and `doctor` work with Python 3 standard library only (zero pip installs required).**
+   * **For Garmin Connect and Strava API sync**, create a lightweight venv:
+     ```bash
+     uv venv /tmp/venv && uv pip install --python /tmp/venv/bin/python "garminconnect==0.3.2" curl-cffi requests
+     ```
+     *(Fallback if `uv` is not installed: `python3 -m venv ~/.unpacer/venv && ~/.unpacer/venv/bin/pip install "garminconnect==0.3.2" curl-cffi requests`)*
 
-### Step 2: Pick One Private Athlete Vault Backend (`<athlete>-running-<year>`)
-Ask the user which **one** private backend they want for their personal vault (Master Plan, Race Playbook, telemetry cache, and visuals), using the standard multi-athlete naming convention `<athlete>-running-<year>`:
-* **Option A (Local / iCloud / Obsidian):** Create `~/.unpacer/vault/<athlete>-running-<year>/` (or set `UNPACER_VAULT_DIR` to their iCloud/Obsidian folder).
-* **Option B (Private Google Drive + Docs):** Create a private Drive folder named `<athlete>-running-<year>` (and optionally set `UNPACER_VAULT_DIR` for local cache mirrors).
-* **Option C (Separate Private GitHub Repo):** Create or clone a private repo named `<athlete>-running-<year>`, point `UNPACER_VAULT_DIR` to its local clone, and verify credentials remain strictly in `~/.unpacer/credentials/`.
+### Step 2: Register One or More Athlete Profiles (`<athlete>-running-<year>`)
+One Unpacer agent instance can coach both the primary user and friends (mixing Garmin and Apple Watch seamlessly) without mixing tokens or plans:
 
-You can verify active credential and vault paths at any time with:
 ```bash
-/tmp/venv/bin/python scripts/unpacer_cli.py paths
+# Register primary Garmin athlete
+python3 scripts/unpacer_cli.py athlete add alex --name "Alex" --platform garmin --year 2027 --set-default
+
+# Register an Apple Watch friend in the same Unpacer instance
+python3 scripts/unpacer_cli.py athlete add sam --name "Sam" --platform apple_watch --year 2027
+
+# List profiles and verify isolated credential & vault paths
+python3 scripts/unpacer_cli.py athlete list
+python3 scripts/unpacer_cli.py paths --athlete sam
 ```
 
-### Step 3: Connect Garmin Connect (Required) & Strava (Optional) Without Ever Asking for Passwords in Chat
-Check if `~/.unpacer/credentials/garmin_tokens.json` already exists (`scripts/unpacer_cli.py paths`). If not, **NEVER ask the user to type their password in chat as the default flow.** Choose the right non-creepy path for their environment:
+Ask each athlete which **one** private vault backend they want (`Local / iCloud / Obsidian`, `Private Google Drive + Docs`, or `Separate Private GitHub Repo`) named `<athlete>-running-<year>`.
 
-* **Path A (Local Agent: Claude Code, Cursor, Codex, Local Antigravity) - Recommended:**
-  Tell the user: *"I never want to see your password in chat. Run this one command in your own terminal. It logs straight into Garmin Connect, saves a revocable OAuth session token locally in `~/.unpacer/credentials/garmin_tokens.json` (`chmod 600`), and never stores your password."*
-  ```bash
-  /tmp/venv/bin/python scripts/unpacer_cli.py auth-garmin
-  ```
-  *(Optional Strava OAuth, zero password needed: `/tmp/venv/bin/python scripts/unpacer_cli.py auth-strava`)*
+### Step 3: Connect Watches & Telemetry Safely (Zero Passwords in Chat, Minimal Exposure)
+Check `scripts/unpacer_cli.py paths --athlete <slug>`. **NEVER ask any user to paste a password in chat.**
 
-* **Path B (Cloud / Remote VM Agent where the user has no local terminal attached to the VM):**
-  Offer two low-friction, zero-password-in-chat choices:
-  1. **Upload a local token file (Best):** Have the user run `python scripts/unpacer_cli.py auth-garmin` once on their own computer and drag-and-drop `~/.unpacer/credentials/garmin_tokens.json` into the chat. Their password never enters the chat or cloud VM.
-  2. **Temporary Self-Destructing Private Google Doc (Zero-terminal option if Google Drive is connected):** Have the user paste their login into a private Google Doc, share the Doc link once, and immediately exchange it for `garmin_tokens.json` (`chmod 600`), delete any local export, and move the Doc to Trash so the password never sits in chat history or Drive.
+* **Garmin Athletes:**
+  * **Local Agent (Recommended):** Have the user run `/tmp/venv/bin/python scripts/unpacer_cli.py auth-garmin --athlete <slug>` in their own terminal (password hidden, never saved; writes only OAuth tokens `chmod 600`).
+  * **Cloud / Remote VM Agent:** Have the user run `auth-garmin` locally and upload the token file once, then immediately ingest it with `--shred-source` so any temporary staging file is overwritten and deleted and any stray password keys are stripped:
+    ```bash
+    python3 scripts/unpacer_cli.py ingest-token --athlete <slug> --provider garmin --from-file /path/to/uploaded_tokens.json --shred-source
+    ```
+    *(Also accepts `--stdin` so the token never touches a staging file at all.)*
 
-* **Path C (Try First, Connect Later):**
-  If the user prefers not to connect any account yet, invite them to drop a `.gpx` race course file or paste recent race splits so they can test race pacing and training plans with zero login.
+* **Apple Watch Athletes (No Garmin Account Needed):**
+  * **Option 1 (Strava OAuth Friend Handoff - Best for Ongoing Sync, Zero Secrets Shared):**
+    1. Save your Strava app credentials once in `~/.unpacer/credentials/_strava_app.json` (created automatically on first `auth-strava`).
+    2. Generate a plain Strava authorize URL for your friend (no client secret, no password):
+       ```bash
+       python3 scripts/unpacer_cli.py auth-strava --athlete sam --auth-url-only
+       ```
+    3. Your friend taps the link, authorizes read access on Strava, and sends you the short-lived `code` from the redirect URL. Exchange it immediately:
+       ```bash
+       /tmp/venv/bin/python scripts/unpacer_cli.py auth-strava --athlete sam --exchange-code "<CODE>"
+       ```
+  * **Option 2 (Offline Apple Health Export - Zero Cloud OAuth Needed):**
+    Have the friend export Health data on iPhone (*Health app -> Profile -> Export All Health Data -> `export.zip`*) and run:
+    ```bash
+    python3 scripts/unpacer_cli.py import-apple-health --athlete sam --file /path/to/export.zip --days 365
+    ```
+    This streams the XML in constant memory and saves a compact JSON summary (runs, weekly rhythm, mindful minutes, RHR, HRV, VO2max) into their private vault.
+  * **Option 3 (Optional Intervals.icu Push):** For automatic Apple Watch calendar sync via Watchletic / Intervals Companion, connect `auth-intervals --athlete sam` (or `ingest-token --provider intervals`) and use `push-intervals`.
 
-Once connected, verify the session by pulling their last 10 runs:
-```bash
-/tmp/venv/bin/python scripts/unpacer_cli.py recent --limit 10
-```
+* **Try First, Connect Later:** Invite any runner to drop a `.gpx` race course file or paste recent splits to test pacing and `.workout` generation with zero login.
 
-### Step 4: Build Their Runner Profile (Forensics + 3 Quick Questions)
-Once Garmin is connected, pull their recent running history and ask the user **3 quick questions**:
+### Step 4: Build Each Runner's Profile (Forensics + 3 Quick Questions)
+Pull recent runs (`recent --athlete <slug> --limit 10` and `shoes --athlete <slug>`) and ask **3 quick questions**:
 1. **Pick Your Mode:**
-   * **Mode 1: Full AI Coach & Pacer** (You design the `X`-week training plan, weekly workouts, race strategy, and push everything to the watch).
-   * **Mode 2: Bring Your Own Coach** (They have a human coach on Final Surge / Telegram / WhatsApp; you never override their coach, and instead translate their coach's text workouts into watch gauges, audit splits, and build race-day course pacers).
-2. **Upcoming Races & Real-Life Travel:** What races are on the calendar, what are the goal times, and what upcoming trips (heat, cold, altitude, busy work weeks) should the plan adapt around?
-3. **How Recent Races Felt:** How did their last 1 to 2 races feel (legs, breathing, stomach/caffeine, hills, water stations)? Record these lessons in their private **Race Playbook** inside their `<athlete>-running-<year>` vault.
+   * **Mode 1: Full AI Coach & Pacer** (Design the `X`-week training plan, weekly workouts, race strategy, and deliver everything to Garmin or Apple Watch).
+   * **Mode 2: Bring Your Own Coach** (Translate a human coach's Final Surge / Telegram / WhatsApp notes into watch gauges, audit splits, and build race-day course pacers without overriding the coach).
+2. **Upcoming Races & Real-Life Travel:** Races on the calendar, goal times, and trips (heat, cold, altitude, busy work weeks).
+3. **How Recent Races Felt:** Legs, breathing, stomach/caffeine, hills, water stations - recorded in that athlete's private **Race Playbook** inside `<athlete>-running-<year>`.
 
 ---
 
-## 3. Core Pacing & Watch Programming Rules
+## 3. Core Pacing, Watch Programming & Mind Rules
 
-When programming workouts or building plans for the user, follow the rules in [`skills/unpacer/SKILL.md`](skills/unpacer/SKILL.md):
+Follow [`skills/unpacer/SKILL.md`](skills/unpacer/SKILL.md):
 
-1. **Respect the Runner's Natural Weekly Rhythm:**
-   * Audit their historical weekly run frequency first. If they thrive on `4 runs/week` with Mondays off and Sunday long runs, keep `85%` of that structure intact rather than forcing a generic 6-day template.
-2. **Never Leave a Blank Watch Screen (`ADR-001`):**
-   * On Garmin watches, `no.target` steps hide the pace/HR gauge. Always attach a `pace.zone` or `heart.rate.zone` target to **every** step (`warmup`, `stride`, `interval`, `cooldown`).
-   * Use `lap.button` (`conditionTypeId: 1`) for interval warmups so the runner can finish their jog, drills, and strides before pressing `LAP` to start Rep 1.
-3. **Tight, Single-Gear Pace Bands + GPS Drift Offset (`ADR-002`):**
-   * Keep interval target pace windows tight (`5 to 6 sec/km` wide, e.g. `3:55 to 4:00/km`).
-   * City races and tree cover cause watches to measure `+0.5% to +1.2%` long (`21.25 to 21.35 km` for a Half Marathon). Set watch GPS target pace **`2 to 3 sec/km` faster** than the required official chip pace.
-4. **Terrain-First Race Pacers (`5 to 7` Gears):**
-   * Never program 15 or 21 separate `1 km` steps for a race. Group the course elevation into `5 to 7` natural terrain segments (Start Crowd Control, Main Climb, Rolling Middle, Fast Descent, Final Kick) with custom watch text notes on each step.
-5. **Phone-Free Animated Strength Workouts (`sportTypeId: 5`, `ADR-004`):**
-   * Only use verified Garmin `(category, exerciseName)` pairs documented in [`skills/unpacer/SKILL.md`](skills/unpacer/SKILL.md) so the watch plays native 3D muscle animations before every set.
+1. **Respect Each Runner's Natural Weekly Rhythm:** Audit historical run frequency first and keep ~85% of their natural schedule intact.
+2. **Never Leave a Blank Watch Screen (`ADR-001` / `ADR-002`):** On Garmin watches, `no.target` steps hide the pace/HR gauge. Always attach a `pace.zone` or `heart.rate.zone` target to **every** running step (`warmup`, `stride`, `interval`, `cooldown`), and use `lap.button` (`conditionTypeId: 1`) for interval warmups.
+3. **Tight, Single-Gear Pace Bands + GPS Drift Offset (`ADR-003`):** Keep active pace bands `5 to 7 sec/km` wide and offset watch GPS targets `2 to 3 sec/km` faster than required chip pace.
+4. **Terrain-First Race Pacers (`5 to 7` Gears):** Group course elevation into `5 to 7` natural terrain macro-blocks with concise wrist cues.
+5. **Phone-Free Animated Strength Workouts (`sportTypeId: 5`, `ADR-004`):** Only use verified Garmin `(category, exerciseName)` pairs from [`skills/unpacer/SKILL.md`](skills/unpacer/SKILL.md).
+6. **Phone-Free Meditation & Breathwork (`sportTypeId: 7` on Garmin / `mindAndBody` on Apple Watch, `ADR-007`):** Trigger silent haptic-guided resets (`lobby-reset`, `waking-up`, `nsdr`, `box`, `4-7-8`, `coherence`, or open-retention `wim-hof`) straight from the wrist with zero phone distraction.
+7. **Apple Watch Delivery (`ADR-008`):** Use `export-apple-workout` to generate native binary `.workout` files (WorkoutKit format) that open straight into the iPhone/Apple Watch Workout app via AirDrop, iMessage, Telegram, WhatsApp, or Email.
 
 ---
 
 ## 4. Quick CLI Reference (`scripts/unpacer_cli.py`)
 
 ```bash
-# 1. Pull recent Garmin + Strava runs and shoe mileage
-/tmp/venv/bin/python scripts/unpacer_cli.py recent --limit 10
+# 1. Manage athletes & audit security
+python3 scripts/unpacer_cli.py athlete list
+python3 scripts/unpacer_cli.py doctor --repo-dir .
 
-# 2. Upload & schedule a pace-targeted interval workout (with open LAP warmup)
-/tmp/venv/bin/python scripts/unpacer_cli.py upload-interval \
+# 2. Pull recent runs & shoes (auto-detects Garmin, Strava, or Apple Health per athlete)
+/tmp/venv/bin/python scripts/unpacer_cli.py recent --athlete alex --limit 10
+/tmp/venv/bin/python scripts/unpacer_cli.py recent --athlete sam --limit 10
+/tmp/venv/bin/python scripts/unpacer_cli.py shoes --athlete sam
+
+# 3. Upload & schedule a pace-targeted interval workout to Garmin (with open LAP warmup)
+/tmp/venv/bin/python scripts/unpacer_cli.py upload-interval --athlete alex \
   --name "4x2km/2min" \
   --desc "W/up 15m + drills + strides, then 4x2km @ 3:55-4:00/km (2m jog), C/d 15m" \
   --reps 4 --rep-type distance --rep-val 2000 \
   --pace-fast "3:55" --pace-slow "4:00" \
   --rest-type time --rest-val 120 \
-  --schedule-date "2026-11-17"
+  --schedule-date "2027-01-19"
 
-# 3. Upload & schedule a Heart-Rate-Zone workout (for hot weather or easy aerobic days)
-/tmp/venv/bin/python scripts/unpacer_cli.py upload-easy-strides \
-  --name "12km Easy Z2 + 6x25s Strides" \
-  --desc "10km in HR Zone 2 + 6x25s fast strides / 60s walk-jog + cooldown" \
-  --easy-km 10.0 --warmup-hr-zone 2 \
-  --strides 6 --stride-sec 25 --rest-sec 60 \
-  --cooldown-hr-zone 2 \
-  --schedule-date "2026-11-19"
+# 4. Export the same workout as a native Apple Watch .workout file (zero pip installs)
+python3 scripts/unpacer_cli.py export-apple-workout --athlete sam \
+  --name "4x2km Threshold" \
+  --reps 4 --rep-type distance --rep-val 2000 \
+  --pace-fast "4:15" --pace-slow "4:20" \
+  --rest-type time --rest-val 120
 
-# 4. Upload all 3 phone-free animated strength workouts to the watch
-/tmp/venv/bin/python scripts/unpacer_cli.py upload-strength-library
+# 5. Upload a phone-free meditation / breathwork timer to Garmin (and optional Apple .workout)
+/tmp/venv/bin/python scripts/unpacer_cli.py upload-meditation --athlete alex \
+  --preset lobby-reset --duration-min 10
+
+/tmp/venv/bin/python scripts/unpacer_cli.py upload-meditation --athlete alex \
+  --preset wim-hof --rounds 3 --breaths-sec 90 --recovery-sec 15
+
+# 6. Upload a custom multi-step Run Pacer or 3D Strength JSON to Garmin
+/tmp/venv/bin/python scripts/unpacer_cli.py upload-json --athlete alex \
+  --file examples/sample_strength_freegym_a.json --schedule-date "2027-01-20"
 ```
