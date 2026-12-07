@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
+import hmac
 import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 # Ensure sibling modules in scripts/ are importable regardless of current working directory
@@ -418,6 +422,149 @@ def ingest_token(ctx: dict, provider: str, from_file: str | None, from_stdin: bo
             print(f"Shredded & deleted staging file: {from_file}")
 
 
+def _require_vault_key() -> str:
+    key = (os.environ.get("UNPACER_VAULT_KEY") or "").strip()
+    if len(key) < 12:
+        sys.exit(
+            "UNPACER_VAULT_KEY env var must be set (at least 12 characters). "
+            "Store it only in your agent's secret manager / environment, never in Git or Drive."
+        )
+    return key
+
+
+def _safe_bundle_relpath(rel_path: str) -> str:
+    norm = os.path.normpath(rel_path).replace("\\", "/")
+    if norm.startswith("/") or norm.startswith("..") or "/../" in f"/{norm}/" or not norm.endswith(".json"):
+        sys.exit(f"Refusing unsafe path inside token bundle: {rel_path!r}")
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) == 2:
+        validate_slug(parts[0])
+    elif len(parts) != 1:
+        sys.exit(f"Refusing unexpected nested path inside token bundle: {rel_path!r}")
+    return norm
+
+
+def vault_seal(out_file: str) -> str:
+    """
+    Encrypt all local OAuth tokens (strictly stripping any password keys) using OpenSSL
+    AES-256-CBC (PBKDF2 200k) + HMAC-SHA256 (Encrypt-then-MAC) keyed by UNPACER_VAULT_KEY.
+    Designed for split-custody persistence across ephemeral cloud VMs: ciphertext goes in
+    your private Drive/iCloud vault, key lives only in your agent's secret store.
+    """
+    key = _require_vault_key()
+    out_abs = os.path.abspath(os.path.expanduser(out_file))
+    assert_outside_git_repo(out_abs)
+
+    files_map: dict[str, Any] = {}
+    if os.path.isdir(CRED_ROOT):
+        for root, _, files in os.walk(CRED_ROOT):
+            for fname in sorted(files):
+                if not fname.endswith(".json"):
+                    continue
+                fpath = os.path.join(root, fname)
+                rel = os.path.relpath(fpath, CRED_ROOT).replace("\\", "/")
+                _safe_bundle_relpath(rel)
+                with open(fpath, "r", encoding="utf-8") as fh:
+                    raw_obj = json.load(fh)
+                cleaned, stripped = _strip_forbidden_keys(raw_obj)
+                if stripped:
+                    print(f"WARNING: Stripped password key(s) from {rel}: {', '.join(sorted(set(stripped)))}")
+                files_map[rel] = cleaned
+
+    athletes_obj = None
+    if os.path.exists(ATHLETES_REGISTRY):
+        with open(ATHLETES_REGISTRY, "r", encoding="utf-8") as fh:
+            athletes_obj, _ = _strip_forbidden_keys(json.load(fh))
+
+    if not files_map and not athletes_obj:
+        sys.exit(f"No token JSON files found under {CRED_ROOT} to seal.")
+
+    bundle = {
+        "schema": "unpacer-token-bundle-v1",
+        "sealed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "credentials": files_map,
+        "athletes_registry": athletes_obj,
+    }
+    plaintext = json.dumps(bundle, separators=(",", ":")).encode("utf-8")
+
+    env = dict(os.environ)
+    env["UNPACER_VAULT_KEY"] = key
+    proc = subprocess.run(
+        ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-salt", "-a", "-pass", "env:UNPACER_VAULT_KEY"],
+        input=plaintext,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        sys.exit(f"OpenSSL encryption failed: {proc.stderr.decode('utf-8', errors='replace').strip()}")
+
+    ct = proc.stdout.decode("ascii").strip()
+    mac = hmac.new(key.encode("utf-8"), ct.encode("ascii"), hashlib.sha256).hexdigest()
+    envelope = {
+        "v": 1,
+        "alg": "aes-256-cbc-pbkdf2-200k+hmac-sha256",
+        "hmac": mac,
+        "ct": ct,
+    }
+    write_secret_json(out_abs, envelope)
+    print(f"Sealed {len(files_map)} OAuth token file(s) -> {out_abs} (AES-256 + HMAC-SHA256, chmod 600).")
+    return out_abs
+
+
+def vault_unseal(from_file: str, shred_source: bool = False) -> int:
+    """
+    Verify HMAC-SHA256 and decrypt an unpacer_tokens.enc bundle using UNPACER_VAULT_KEY,
+    restoring OAuth tokens into local CRED_ROOT (chmod 700 / 600) outside any git repo.
+    """
+    key = _require_vault_key()
+    src = os.path.expanduser(from_file)
+    with open(src, "r", encoding="utf-8") as fh:
+        envelope = json.load(fh)
+
+    if not isinstance(envelope, dict) or envelope.get("v") != 1 or not envelope.get("ct") or not envelope.get("hmac"):
+        sys.exit("Invalid encrypted token bundle format.")
+
+    ct = str(envelope["ct"]).strip()
+    expected_mac = hmac.new(key.encode("utf-8"), ct.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_mac, str(envelope["hmac"])):
+        sys.exit("Integrity check failed: wrong UNPACER_VAULT_KEY or corrupted token bundle.")
+
+    env = dict(os.environ)
+    env["UNPACER_VAULT_KEY"] = key
+    proc = subprocess.run(
+        ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-salt", "-a", "-pass", "env:UNPACER_VAULT_KEY"],
+        input=(ct + "\n").encode("ascii"),
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        sys.exit("OpenSSL decryption failed (wrong UNPACER_VAULT_KEY or corrupted bundle).")
+
+    bundle = json.loads(proc.stdout.decode("utf-8"))
+    if bundle.get("schema") != "unpacer-token-bundle-v1":
+        sys.exit(f"Unsupported token bundle schema: {bundle.get('schema')}")
+
+    ensure_private_dir(CRED_ROOT)
+    restored = 0
+    for rel, obj in (bundle.get("credentials") or {}).items():
+        safe_rel = _safe_bundle_relpath(rel)
+        cleaned, _ = _strip_forbidden_keys(obj)
+        dest = os.path.join(CRED_ROOT, safe_rel)
+        write_secret_json(dest, cleaned)
+        restored += 1
+
+    if bundle.get("athletes_registry"):
+        cleaned_reg, _ = _strip_forbidden_keys(bundle["athletes_registry"])
+        write_secret_json(ATHLETES_REGISTRY, cleaned_reg)
+
+    print(f"Unsealed {restored} OAuth token file(s) -> {CRED_ROOT} (chmod 600).")
+    if shred_source and shred_file(src):
+        print(f"Shredded temporary encrypted bundle: {src}")
+    return restored
+
+
 def run_doctor(repo_dir: str, install_git_hook: bool) -> int:
     """Audit credential isolation, file permissions, and scan repo for stray secret/telemetry files."""
     issues = 0
@@ -454,6 +601,7 @@ def run_doctor(repo_dir: str, install_git_hook: bool) -> int:
     abs_repo = os.path.abspath(repo_dir)
     suspect_patterns = (
         re.compile(r".*tokens.*\.json$", re.I),
+        re.compile(r".*\.enc$", re.I),
         re.compile(r"^athletes\.json$", re.I),
         re.compile(r"^export\.xml$", re.I),
         re.compile(r".*\.workout$", re.I),
@@ -481,7 +629,7 @@ def run_doctor(repo_dir: str, install_git_hook: bool) -> int:
             hook_body = """#!/usr/bin/env bash
 set -euo pipefail
 STAGED=$(git diff --cached --name-only)
-BLOCKED_RE='(tokens.*\\.json$|credentials|athletes\\.json$|export\\.xml$|\\.workout$|\\.fit$|SOURCE_.*\\.json$)'
+BLOCKED_RE='(tokens.*\\.json$|\\.enc$|credentials|athletes\\.json$|export\\.xml$|\\.workout$|\\.fit$|SOURCE_.*\\.json$)'
 if echo "$STAGED" | grep -Eiq "$BLOCKED_RE"; then
   echo "UNPACER PRE-COMMIT BLOCK: Refusing to commit credential or personal athlete file:"
   echo "$STAGED" | grep -Ei "$BLOCKED_RE"
@@ -931,6 +1079,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Install local .git/hooks/pre-commit guard blocking tokens & personal exports",
     )
 
+    p_seal = sub.add_parser(
+        "vault-seal",
+        help="Encrypt local OAuth tokens (zero passwords) with UNPACER_VAULT_KEY into an authenticated .enc bundle",
+    )
+    p_seal.add_argument("--out", required=True, help="Output path outside any git repo (e.g. /tmp/unpacer_tokens.enc)")
+
+    p_unseal = sub.add_parser(
+        "vault-unseal",
+        help="Decrypt an authenticated .enc token bundle using UNPACER_VAULT_KEY into local chmod-600 credentials",
+    )
+    p_unseal.add_argument("--from-file", required=True, help="Path to encrypted unpacer_tokens.enc file")
+    p_unseal.add_argument("--shred-source", action="store_true", help="Zero-overwrite and delete --from-file after unsealing")
+
     # Telemetry commands
     p_sync = sub.add_parser("recent", parents=[shared], help="Fetch recent runs (Garmin, Strava, or Apple Health)")
     p_sync.add_argument("--limit", type=int, default=10)
@@ -1112,6 +1273,14 @@ def main() -> None:
 
     if args.cmd == "doctor":
         sys.exit(run_doctor(args.repo_dir, args.install_git_hook))
+
+    if args.cmd == "vault-seal":
+        vault_seal(args.out)
+        return
+
+    if args.cmd == "vault-unseal":
+        vault_unseal(args.from_file, shred_source=args.shred_source)
+        return
 
     ctx = resolve_athlete_context(getattr(args, "athlete", None))
 

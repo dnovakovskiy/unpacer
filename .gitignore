@@ -8,6 +8,7 @@ intervals_tokens.json
 .env.*
 *.pem
 *.key
+*.enc
 
 # Personal Athlete Telemetry, Apple Watch Exports & Raw Data Vaults
 *_vault/

@@ -254,6 +254,70 @@ class TestMultiAthleteAndSecurity(unittest.TestCase):
             )
             self.assertEqual(doc.returncode, 0, msg=doc.stdout + doc.stderr)
 
+    def test_vault_seal_and_unseal_split_custody(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            env["UNPACER_CRED_DIR"] = os.path.join(tmp, "creds")
+            env["UNPACER_VAULT_DIR"] = os.path.join(tmp, "vault")
+            env["UNPACER_ATHLETES_FILE"] = os.path.join(tmp, "athletes.json")
+            env["UNPACER_VAULT_KEY"] = "test-strong-passphrase-2027!"
+            cli = [sys.executable, os.path.join(SCRIPTS_DIR, "unpacer_cli.py")]
+
+            # Create athlete + token
+            subprocess.run(
+                cli + ["athlete", "add", "alex", "--watch", "garmin", "--default"],
+                env=env,
+                check=True,
+                capture_output=True,
+            )
+            tok_in = os.path.join(tmp, "tok.json")
+            with open(tok_in, "w", encoding="utf-8") as fh:
+                json.dump({"di_token": "super-secret-oauth-token", "password": "must-strip"}, fh)
+            subprocess.run(
+                cli + ["ingest-token", "--athlete", "alex", "--provider", "garmin", "--from-file", tok_in],
+                env=env,
+                check=True,
+                capture_output=True,
+            )
+
+            # Refuse sealing inside a git repo
+            bad_out = os.path.join(REPO_ROOT, "should_fail.enc")
+            bad = subprocess.run(cli + ["vault-seal", "--out", bad_out], env=env, capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertFalse(os.path.exists(bad_out))
+
+            # Seal outside git repo
+            enc_path = os.path.join(tmp, "unpacer_tokens.enc")
+            subprocess.run(cli + ["vault-seal", "--out", enc_path], env=env, check=True, capture_output=True)
+            enc_text = open(enc_path, encoding="utf-8").read()
+            self.assertNotIn("super-secret-oauth-token", enc_text)
+            self.assertNotIn("must-strip", enc_text)
+
+            # Wrong key must fail HMAC verification before decrypting
+            bad_env = dict(env)
+            bad_env["UNPACER_VAULT_KEY"] = "wrong-passphrase-000000!"
+            bad_unseal = subprocess.run(
+                cli + ["vault-unseal", "--from-file", enc_path], env=bad_env, capture_output=True, text=True
+            )
+            self.assertNotEqual(bad_unseal.returncode, 0)
+
+            # Wipe local creds to simulate fresh ephemeral VM, then unseal + shred source
+            dest_tok = os.path.join(env["UNPACER_CRED_DIR"], "alex", "garmin_tokens.json")
+            os.unlink(dest_tok)
+            self.assertFalse(os.path.exists(dest_tok))
+            subprocess.run(
+                cli + ["vault-unseal", "--from-file", enc_path, "--shred-source"],
+                env=env,
+                check=True,
+                capture_output=True,
+            )
+            self.assertFalse(os.path.exists(enc_path))
+            self.assertTrue(os.path.exists(dest_tok))
+            self.assertEqual(stat.S_IMODE(os.stat(dest_tok).st_mode), 0o600)
+            restored = json.load(open(dest_tok, encoding="utf-8"))
+            self.assertEqual(restored["di_token"], "super-secret-oauth-token")
+            self.assertNotIn("password", restored)
+
 
 if __name__ == "__main__":
     unittest.main()
