@@ -926,6 +926,208 @@ def build_finalsurge_interval_workout(
     }
 
 
+def build_easy_run_workout(
+    name: str,
+    total_km: float,
+    description: str | None = None,
+    warmup_km: float = 1.5,
+    turnaround: bool = False,
+    hr_low: int | None = None,
+    hr_high: int | None = None,
+    hr_zone: int | None = None,
+    pace_fast: str | None = None,
+    pace_slow: str | None = None,
+    warmup_hr_high: int | None = None,
+    finish_km: float = 0.0,
+    finish_hr_low: int | None = None,
+    finish_hr_high: int | None = None,
+    strides: int = 0,
+    stride_sec: int = 30,
+    stride_rest: int = 30,
+    stride_pace_fast: str = "3:35",
+    stride_pace_slow: str = "4:05",
+    open_buffer: bool = True,
+) -> dict:
+    """
+    Build an aerobic Z2 / Long Run workout with:
+    - Optional exact 50% halfway turnaround buzz (--turnaround) for out-and-back routes.
+    - Optional 30s/30s (configurable) strides near the end of the return leg.
+    - Optional steady finish block (e.g. final 2-3 km on long runs).
+    - Default open lap.button buffer step at the end so the workout never terminates early
+      if the runner still has distance back to the door or wants to keep running.
+    """
+    if total_km <= 0:
+        raise ValueError("total_km must be positive.")
+
+    total_m = int(round(total_km * 1000))
+    wup_m = min(int(round(max(0.0, warmup_km) * 1000)), int(total_m * 0.4))
+    finish_m = int(round(max(0.0, finish_km) * 1000))
+    # Approximate distance covered by strides + rests (~220m per 30s/30s pair) so turnaround stays accurate
+    stride_est_m = int(round(strides * ((stride_sec * 4.3) + (stride_rest * 2.8)))) if strides > 0 else 0
+
+    if not (hr_zone or (hr_low and hr_high) or (pace_fast and pace_slow)):
+        hr_zone = 2
+
+    wup_h_lo = max(95, (hr_low - 12)) if (hr_low and hr_high) else None
+    wup_h_hi = (warmup_hr_high or max(110, hr_high - 6)) if (hr_low and hr_high) else None
+    wup_hz = hr_zone if (hr_zone and not (hr_low and hr_high)) else None
+
+    def main_target_kwargs() -> dict:
+        if hr_low and hr_high:
+            return {"hr_low": hr_low, "hr_high": hr_high}
+        if hr_zone is not None:
+            return {"hr_zone": hr_zone}
+        return {"pace_fast": pace_fast, "pace_slow": pace_slow}
+
+    def easy_target_kwargs() -> dict:
+        if wup_h_lo and wup_h_hi:
+            return {"hr_low": wup_h_lo, "hr_high": wup_h_hi}
+        if wup_hz is not None:
+            return {"hr_zone": wup_hz}
+        return {"pace_fast": pace_fast or "4:55", "pace_slow": pace_slow or "5:35"}
+
+    steps: list[dict] = []
+    order = 1
+
+    if wup_m > 0:
+        steps.append(
+            make_exec_step(
+                order,
+                "warmup",
+                "distance",
+                float(wup_m),
+                description=f"Gentle start {wup_m/1000:.1f}km.",
+                **easy_target_kwargs(),
+            )
+        )
+        order += 1
+
+    half_m = total_m // 2
+    if turnaround and half_m > wup_m:
+        out_m = half_m - wup_m
+        steps.append(
+            make_exec_step(
+                order,
+                "interval",
+                "distance",
+                float(out_m),
+                description=f"First half {out_m/1000:.1f}km. Buzz at end = {half_m/1000:.1f}km halfway hint.",
+                **main_target_kwargs(),
+            )
+        )
+        order += 1
+
+        back_budget_m = max(0, (total_m - half_m) - finish_m - stride_est_m)
+        if back_budget_m >= 500:
+            steps.append(
+                make_exec_step(
+                    order,
+                    "interval",
+                    "distance",
+                    float(back_budget_m),
+                    description=(
+                        f"HALFWAY {half_m/1000:.1f}km (turn around if out-and-back) | "
+                        f"{(total_m - half_m)/1000:.1f}km left."
+                    ),
+                    **main_target_kwargs(),
+                )
+            )
+            order += 1
+    else:
+        body_m = max(500, total_m - wup_m - finish_m - stride_est_m)
+        steps.append(
+            make_exec_step(
+                order,
+                "interval",
+                "distance",
+                float(body_m),
+                description=f"Steady aerobic {body_m/1000:.1f}km.",
+                **main_target_kwargs(),
+            )
+        )
+        order += 1
+
+    if strides > 0:
+        rest_target = {"hr_low": wup_h_lo, "hr_high": (hr_high + 2)} if (wup_h_lo and hr_high) else easy_target_kwargs()
+        s_active = make_exec_step(
+            order + 1,
+            "interval",
+            "time",
+            float(stride_sec),
+            pace_fast=stride_pace_fast,
+            pace_slow=stride_pace_slow,
+            child_step_id=1,
+            description=f"{stride_sec}s smooth relaxed stride.",
+        )
+        s_rest = make_exec_step(
+            order + 2,
+            "rest",
+            "time",
+            float(stride_rest),
+            child_step_id=1,
+            description=f"{stride_rest}s easy jog recovery.",
+            **rest_target,
+        )
+        steps.append(make_repeat_group(order, strides, [s_active, s_rest], child_step_id=1))
+        order += 3
+
+    if finish_m > 0:
+        if finish_hr_low and finish_hr_high:
+            fin_kwargs = {"hr_low": finish_hr_low, "hr_high": finish_hr_high}
+        elif hr_zone is not None:
+            fin_kwargs = {"hr_zone": min(5, hr_zone + 1)}
+        else:
+            fin_kwargs = main_target_kwargs()
+        steps.append(
+            make_exec_step(
+                order,
+                "interval",
+                "distance",
+                float(finish_m),
+                description=f"Controlled finish {finish_m/1000:.1f}km (stay inside target!).",
+                **fin_kwargs,
+            )
+        )
+        order += 1
+
+    if open_buffer:
+        steps.append(
+            make_exec_step(
+                order,
+                "cooldown",
+                "lap.button",
+                None,
+                description="Open buffer to door (workout keeps recording until you press STOP).",
+                **easy_target_kwargs(),
+            )
+        )
+
+    turn_note = f" Halfway TURN AROUND buzz at {half_m/1000:.1f}km." if turnaround else ""
+    buf_note = " Open LAP buffer at end so workout never stops early." if open_buffer else ""
+    final_desc = description or f"Unpacer {total_km:.1f}km easy/aerobic run.{turn_note}{buf_note}"
+
+    return {
+        "workoutName": name,
+        "description": final_desc,
+        "sportType": {
+            "sportTypeId": 1,
+            "sportTypeKey": "running",
+            "displayOrder": 1,
+        },
+        "workoutSegments": [
+            {
+                "segmentOrder": 1,
+                "sportType": {
+                    "sportTypeId": 1,
+                    "sportTypeKey": "running",
+                    "displayOrder": 1,
+                },
+                "workoutSteps": steps,
+            }
+        ],
+    }
+
+
 def _slugify_filename(name: str) -> str:
     clean = re.sub(r"[^a-zA-Z0-9_-]+", "_", name.strip()).strip("_").lower()
     return clean or "unpacer_workout"
@@ -1130,6 +1332,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--apple-out", default=None, help="Also export binary Apple Watch .workout file to this path")
     p_up.add_argument("--out", default=None, help="Optional path to save Garmin JSON payload")
     p_up.add_argument("--dry-run", action="store_true", help="Build locally without uploading to Garmin Connect")
+
+    p_easy = sub.add_parser(
+        "upload-easy",
+        parents=[shared],
+        help="Build & upload Z2 / Long Run workout with optional --turnaround 50%% midpoint hint, 30s/30s strides & open buffer",
+    )
+    p_easy.add_argument("--name", required=True, help="Workout name, e.g. '12km Z2 (Halfway @6k)'")
+    p_easy.add_argument("--total-km", type=float, required=True, help="Target total distance in km")
+    p_easy.add_argument("--desc", default=None, help="Optional workout description")
+    p_easy.add_argument("--warmup-km", type=float, default=1.5, help="Gentle warmup distance in km (default 1.5)")
+    p_easy.add_argument(
+        "--turnaround",
+        action="store_true",
+        help="Insert a 50%% midpoint buzz/hint (helpful turnaround cue for out-and-back runs)",
+    )
+    p_easy.add_argument("--hr-low", type=int, default=None, help="Custom HR lower bound (bpm)")
+    p_easy.add_argument("--hr-high", type=int, default=None, help="Custom HR ceiling (bpm; buzzes when exceeded)")
+    p_easy.add_argument("--warmup-hr-high", type=int, default=None, help="Optional warmup HR ceiling (bpm)")
+    p_easy.add_argument("--hr-zone", type=int, default=None, help="Native Garmin HR Zone (1..5)")
+    p_easy.add_argument("--pace-fast", default=None, help="Optional fast pace bound M:SS (if using pace instead of HR)")
+    p_easy.add_argument("--pace-slow", default=None, help="Optional slow pace bound M:SS")
+    p_easy.add_argument("--finish-km", type=float, default=0.0, help="Optional steady finish distance in km (e.g. 2 or 3)")
+    p_easy.add_argument("--finish-hr-low", type=int, default=None, help="Finish step HR lower bound (bpm)")
+    p_easy.add_argument("--finish-hr-high", type=int, default=None, help="Finish step HR ceiling (bpm)")
+    p_easy.add_argument("--strides", type=int, default=0, help="Number of strides near end of run (e.g. 4)")
+    p_easy.add_argument("--stride-sec", type=int, default=30, help="Stride duration in seconds (default 30)")
+    p_easy.add_argument("--stride-rest", type=int, default=30, help="Easy jog recovery between strides in seconds (default 30)")
+    p_easy.add_argument(
+        "--no-open-buffer",
+        action="store_true",
+        help="Omit the trailing open LAP buffer step (by default kept so workout never ends before you reach your door)",
+    )
+    p_easy.add_argument("--schedule-date", default=None, help="Optional YYYY-MM-DD date to schedule on Garmin Calendar")
+    p_easy.add_argument("--apple-out", default=None, help="Also export binary Apple Watch .workout file")
+    p_easy.add_argument("--out", default=None, help="Optional path to save Garmin JSON payload")
+    p_easy.add_argument("--dry-run", action="store_true", help="Build locally without uploading to Garmin Connect")
 
     p_aw = sub.add_parser(
         "export-apple-workout",
@@ -1527,6 +1765,49 @@ def main() -> None:
         res = api.upload_workout(payload)
         wid = res.get("workoutId")
         print(f"Uploaded Workout ID: {wid} ({res.get('workoutName')})")
+        if args.schedule_date and wid:
+            sres = api.schedule_workout(wid, args.schedule_date)
+            print(f"Scheduled Workout {wid} on {args.schedule_date}: {sres}")
+        return
+
+    if args.cmd == "upload-easy":
+        payload = build_easy_run_workout(
+            name=args.name,
+            total_km=args.total_km,
+            description=args.desc,
+            warmup_km=args.warmup_km,
+            turnaround=args.turnaround,
+            hr_low=args.hr_low,
+            hr_high=args.hr_high,
+            hr_zone=args.hr_zone,
+            pace_fast=args.pace_fast,
+            pace_slow=args.pace_slow,
+            warmup_hr_high=args.warmup_hr_high,
+            finish_km=args.finish_km,
+            finish_hr_low=args.finish_hr_low,
+            finish_hr_high=args.finish_hr_high,
+            strides=args.strides,
+            stride_sec=args.stride_sec,
+            stride_rest=args.stride_rest,
+            open_buffer=not args.no_open_buffer,
+        )
+        if args.out:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+            with open(args.out, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            print(f"Saved Garmin JSON -> {args.out}")
+        if args.apple_out:
+            plan = garmin_workout_to_apple_plan(payload)
+            save_apple_workout(plan, args.apple_out)
+            print(f"Exported Apple Watch .workout -> {args.apple_out} ({os.path.getsize(args.apple_out)} bytes)")
+        if args.dry_run:
+            if not args.out:
+                print(json.dumps(payload, indent=2))
+            return
+        api = get_garmin_client(ctx)
+        res = api.upload_workout(payload)
+        wid = res.get("workoutId")
+        print(f"Uploaded Easy/Long Run ID: {wid} ({res.get('workoutName')})")
         if args.schedule_date and wid:
             sres = api.schedule_workout(wid, args.schedule_date)
             print(f"Scheduled Workout {wid} on {args.schedule_date}: {sres}")

@@ -138,21 +138,27 @@ python3 scripts/unpacer_cli.py doctor --repo-dir .
   --rest-type time --rest-val 120 \
   --schedule-date "2027-01-19"
 
-# 4. Export the same workout as a native Apple Watch .workout file (zero pip installs)
+# 4. Upload an easy/long run with 50% halfway turnaround hint, 30s/30s strides & open LAP buffer
+/tmp/venv/bin/python scripts/unpacer_cli.py upload-easy --athlete alex \
+  --name "12km Z2 (Halfway @6k) + 4x30s" \
+  --total-km 12 --warmup-km 1.5 --turnaround \
+  --hr-low 125 --hr-high 148 --strides 4 --stride-sec 30 --stride-rest 30
+
+# 5. Export a workout as a native Apple Watch .workout file (zero pip installs)
 python3 scripts/unpacer_cli.py export-apple-workout --athlete sam \
   --name "4x2km Threshold" \
   --reps 4 --rep-type distance --rep-val 2000 \
   --pace-fast "4:15" --pace-slow "4:20" \
   --rest-type time --rest-val 120
 
-# 5. Upload a phone-free meditation / breathwork timer to Garmin (and optional Apple .workout)
+# 6. Upload a phone-free meditation / breathwork timer to Garmin (and optional Apple .workout)
 /tmp/venv/bin/python scripts/unpacer_cli.py upload-meditation --athlete alex \
   --preset lobby-reset --duration-min 10
 
 /tmp/venv/bin/python scripts/unpacer_cli.py upload-meditation --athlete alex \
   --preset wim-hof --rounds 3 --breaths-sec 90 --recovery-sec 15
 
-# 6. Upload a custom multi-step Run Pacer or 3D Strength JSON to Garmin
+# 7. Upload a custom multi-step Run Pacer or 3D Strength JSON to Garmin
 /tmp/venv/bin/python scripts/unpacer_cli.py upload-json --athlete alex \
   --file examples/sample_strength_freegym_a.json --schedule-date "2027-01-20"
 ```

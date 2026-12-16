@@ -289,7 +289,8 @@ class TestMultiAthleteAndSecurity(unittest.TestCase):
             # Seal outside git repo
             enc_path = os.path.join(tmp, "unpacer_tokens.enc")
             subprocess.run(cli + ["vault-seal", "--out", enc_path], env=env, check=True, capture_output=True)
-            enc_text = open(enc_path, encoding="utf-8").read()
+            with open(enc_path, encoding="utf-8") as fh:
+                enc_text = fh.read()
             self.assertNotIn("super-secret-oauth-token", enc_text)
             self.assertNotIn("must-strip", enc_text)
 
@@ -314,9 +315,63 @@ class TestMultiAthleteAndSecurity(unittest.TestCase):
             self.assertFalse(os.path.exists(enc_path))
             self.assertTrue(os.path.exists(dest_tok))
             self.assertEqual(stat.S_IMODE(os.stat(dest_tok).st_mode), 0o600)
-            restored = json.load(open(dest_tok, encoding="utf-8"))
+            with open(dest_tok, encoding="utf-8") as fh:
+                restored = json.load(fh)
             self.assertEqual(restored["di_token"], "super-secret-oauth-token")
             self.assertNotIn("password", restored)
+
+    def test_easy_run_turnaround_and_open_buffer(self):
+        # 16km Long Run with 50% halfway turnaround @ 8.0km, 2km Z3 finish, and open LAP safety buffer
+        lr = unpacer_cli.build_easy_run_workout(
+            name="16km LR (Halfway @8k)",
+            total_km=16.0,
+            warmup_km=2.0,
+            turnaround=True,
+            hr_low=125,
+            hr_high=148,
+            finish_km=2.0,
+            finish_hr_low=138,
+            finish_hr_high=155,
+        )
+        steps = lr["workoutSegments"][0]["workoutSteps"]
+        self.assertEqual(len(steps), 5)
+        # First half: 2.0km warmup + 6.0km out = exact 8.0km halfway hint
+        self.assertEqual(steps[0]["endConditionValue"], 2000.0)
+        self.assertEqual(steps[1]["endConditionValue"], 6000.0)
+        self.assertIn("8.0km", steps[1]["description"])
+        # Return leg: 6.0km Z2 + 2.0km finish
+        self.assertEqual(steps[2]["endConditionValue"], 6000.0)
+        self.assertIn("HALFWAY 8.0km", steps[2]["description"])
+        self.assertEqual(steps[3]["endConditionValue"], 2000.0)
+        self.assertEqual(steps[3]["targetValueTwo"], 155.0)
+        # Trailing open buffer on lap.button so workout never ends early
+        self.assertEqual(steps[4]["stepType"]["stepTypeKey"], "cooldown")
+        self.assertEqual(steps[4]["endCondition"]["conditionTypeKey"], "lap.button")
+
+        # 10km Easy + 4x30s/30s strides + turnaround @ 5.0km + Apple Watch binary conversion
+        easy = unpacer_cli.build_easy_run_workout(
+            name="10km Z2 + 4x30s",
+            total_km=10.0,
+            warmup_km=1.5,
+            turnaround=True,
+            hr_low=125,
+            hr_high=148,
+            strides=4,
+            stride_sec=30,
+            stride_rest=30,
+        )
+        esteps = easy["workoutSegments"][0]["workoutSteps"]
+        self.assertEqual(esteps[0]["endConditionValue"] + esteps[1]["endConditionValue"], 5000.0)
+        rep = esteps[3]
+        self.assertEqual(rep["type"], "RepeatGroupDTO")
+        self.assertEqual(rep["numberOfIterations"], 4)
+        self.assertEqual(rep["workoutSteps"][0]["endConditionValue"], 30.0)
+        self.assertEqual(rep["workoutSteps"][1]["endConditionValue"], 30.0)
+        self.assertEqual(esteps[-1]["endCondition"]["conditionTypeKey"], "lap.button")
+
+        plan = apple_workout.garmin_workout_to_apple_plan(easy)
+        blob = apple_workout.encode_workout_plan(plan)
+        self.assertGreater(len(blob), 100)
 
 
 if __name__ == "__main__":
