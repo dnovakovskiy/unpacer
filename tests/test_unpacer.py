@@ -348,26 +348,65 @@ class TestMultiAthleteAndSecurity(unittest.TestCase):
         self.assertEqual(steps[4]["stepType"]["stepTypeKey"], "cooldown")
         self.assertEqual(steps[4]["endCondition"]["conditionTypeKey"], "lap.button")
 
-        # 10km Easy + 4x30s/30s strides + turnaround @ 5.0km + Apple Watch binary conversion
+        # 10km Easy + 6x30s/30s strides + turnaround @ 5.0km + auto-budgeted 2.0km open LAP cooldown
         easy = unpacer_cli.build_easy_run_workout(
-            name="10km Z2 + 4x30s",
+            name="10km Z2 + 6x30s",
             total_km=10.0,
             warmup_km=1.5,
             turnaround=True,
             hr_low=125,
             hr_high=148,
-            strides=4,
+            strides=6,
             stride_sec=30,
             stride_rest=30,
         )
         esteps = easy["workoutSegments"][0]["workoutSteps"]
         self.assertEqual(esteps[0]["endConditionValue"] + esteps[1]["endConditionValue"], 5000.0)
+        # Return leg before strides: 5000 - 1278 (6x30s/30s) - 2000 (budgeted cooldown) = 1722m
+        self.assertEqual(esteps[2]["endConditionValue"], 1722.0)
         rep = esteps[3]
         self.assertEqual(rep["type"], "RepeatGroupDTO")
-        self.assertEqual(rep["numberOfIterations"], 4)
+        self.assertEqual(rep["numberOfIterations"], 6)
         self.assertEqual(rep["workoutSteps"][0]["endConditionValue"], 30.0)
         self.assertEqual(rep["workoutSteps"][1]["endConditionValue"], 30.0)
+        self.assertEqual(esteps[-1]["stepType"]["stepTypeKey"], "cooldown")
         self.assertEqual(esteps[-1]["endCondition"]["conditionTypeKey"], "lap.button")
+        self.assertIn("2.0km", esteps[-1]["description"])
+
+        # Auto 1.5km cooldown on an 8km (<9km) run with 6x30s/30s strides
+        short_easy = unpacer_cli.build_easy_run_workout(
+            name="8km Z2 + 6x30s",
+            total_km=8.0,
+            warmup_km=1.5,
+            turnaround=True,
+            hr_low=118,
+            hr_high=145,
+            strides=6,
+            stride_sec=30,
+            stride_rest=30,
+        )
+        ssteps = short_easy["workoutSegments"][0]["workoutSteps"]
+        self.assertEqual(ssteps[0]["endConditionValue"] + ssteps[1]["endConditionValue"], 4000.0)
+        # Auto 1.5km cooldown on <9km run: 4000 - 1278 - 1500 = 1222m
+        self.assertEqual(ssteps[2]["endConditionValue"], 1222.0)
+        self.assertIn("1.5km", ssteps[-1]["description"])
+
+        # Explicit cooldown_km override (2.5km on 10km run: 5000 - 1278 - 2500 = 1222m)
+        custom_cd = unpacer_cli.build_easy_run_workout(
+            name="10km Z2 + 6x30s (2.5k CD)",
+            total_km=10.0,
+            warmup_km=1.5,
+            turnaround=True,
+            hr_low=125,
+            hr_high=148,
+            strides=6,
+            stride_sec=30,
+            stride_rest=30,
+            cooldown_km=2.5,
+        )
+        csteps = custom_cd["workoutSegments"][0]["workoutSteps"]
+        self.assertEqual(csteps[2]["endConditionValue"], 1222.0)
+        self.assertIn("2.5km", csteps[-1]["description"])
 
         plan = apple_workout.garmin_workout_to_apple_plan(easy)
         blob = apple_workout.encode_workout_plan(plan)

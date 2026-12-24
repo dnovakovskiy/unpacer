@@ -946,15 +946,17 @@ def build_easy_run_workout(
     stride_rest: int = 30,
     stride_pace_fast: str = "3:35",
     stride_pace_slow: str = "4:05",
+    cooldown_km: float | None = None,
     open_buffer: bool = True,
 ) -> dict:
     """
     Build an aerobic Z2 / Long Run workout with:
     - Optional exact 50% halfway turnaround buzz (--turnaround) for out-and-back routes.
-    - Optional 30s/30s (configurable) strides near the end of the return leg.
+    - Optional 30s/30s (configurable) strides on the return leg.
     - Optional steady finish block (e.g. final 2-3 km on long runs).
-    - Default open lap.button buffer step at the end so the workout never terminates early
-      if the runner still has distance back to the door or wants to keep running.
+    - Budgeted open lap.button cooldown (auto-budgeted to 2.0km for >=9km or 1.5km for <9km
+      whenever strides > 0, or custom via cooldown_km) so strides never land at the front door
+      and the workout never terminates early before you press STOP.
     """
     if total_km <= 0:
         raise ValueError("total_km must be positive.")
@@ -962,8 +964,13 @@ def build_easy_run_workout(
     total_m = int(round(total_km * 1000))
     wup_m = min(int(round(max(0.0, warmup_km) * 1000)), int(total_m * 0.4))
     finish_m = int(round(max(0.0, finish_km) * 1000))
-    # Approximate distance covered by strides + rests (~220m per 30s/30s pair) so turnaround stays accurate
+    # Approximate distance covered by strides + rests (~213m per 30s/30s pair) so turnaround stays accurate
     stride_est_m = int(round(strides * ((stride_sec * 4.3) + (stride_rest * 2.8)))) if strides > 0 else 0
+    if cooldown_km is None:
+        resolved_cd_km = (2.0 if total_km >= 9.0 else 1.5) if strides > 0 else 0.0
+    else:
+        resolved_cd_km = max(0.0, cooldown_km)
+    cooldown_m = int(round(resolved_cd_km * 1000))
 
     if not (hr_zone or (hr_low and hr_high) or (pace_fast and pace_slow)):
         hr_zone = 2
@@ -1017,7 +1024,7 @@ def build_easy_run_workout(
         )
         order += 1
 
-        back_budget_m = max(0, (total_m - half_m) - finish_m - stride_est_m)
+        back_budget_m = max(0, (total_m - half_m) - finish_m - stride_est_m - cooldown_m)
         if back_budget_m >= 500:
             steps.append(
                 make_exec_step(
@@ -1034,7 +1041,7 @@ def build_easy_run_workout(
             )
             order += 1
     else:
-        body_m = max(500, total_m - wup_m - finish_m - stride_est_m)
+        body_m = max(500, total_m - wup_m - finish_m - stride_est_m - cooldown_m)
         steps.append(
             make_exec_step(
                 order,
@@ -1090,20 +1097,30 @@ def build_easy_run_workout(
         )
         order += 1
 
-    if open_buffer:
+    if open_buffer or cooldown_m > 0:
+        cd_desc = (
+            f"Open cooldown ~{cooldown_m/1000:.1f}km budgeted (stays open until you press STOP)."
+            if cooldown_m > 0
+            else "Open buffer to door (workout keeps recording until you press STOP)."
+        )
         steps.append(
             make_exec_step(
                 order,
                 "cooldown",
                 "lap.button",
                 None,
-                description="Open buffer to door (workout keeps recording until you press STOP).",
+                description=cd_desc,
                 **easy_target_kwargs(),
             )
         )
 
     turn_note = f" Halfway TURN AROUND buzz at {half_m/1000:.1f}km." if turnaround else ""
-    buf_note = " Open LAP buffer at end so workout never stops early." if open_buffer else ""
+    if cooldown_m > 0:
+        buf_note = f" Open LAP cooldown (~{cooldown_m/1000:.1f}km budgeted) until STOP."
+    elif open_buffer:
+        buf_note = " Open LAP buffer at end so workout never stops early."
+    else:
+        buf_note = ""
     final_desc = description or f"Unpacer {total_km:.1f}km easy/aerobic run.{turn_note}{buf_note}"
 
     return {
@@ -1356,9 +1373,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_easy.add_argument("--finish-km", type=float, default=0.0, help="Optional steady finish distance in km (e.g. 2 or 3)")
     p_easy.add_argument("--finish-hr-low", type=int, default=None, help="Finish step HR lower bound (bpm)")
     p_easy.add_argument("--finish-hr-high", type=int, default=None, help="Finish step HR ceiling (bpm)")
-    p_easy.add_argument("--strides", type=int, default=0, help="Number of strides near end of run (e.g. 4)")
+    p_easy.add_argument("--strides", type=int, default=0, help="Number of strides on return leg (e.g. 6)")
     p_easy.add_argument("--stride-sec", type=int, default=30, help="Stride duration in seconds (default 30)")
     p_easy.add_argument("--stride-rest", type=int, default=30, help="Easy jog recovery between strides in seconds (default 30)")
+    p_easy.add_argument(
+        "--cooldown-km",
+        type=float,
+        default=None,
+        help="Distance in km budgeted out of --total-km for the trailing open LAP cooldown (auto 2.0km for >=9km or 1.5km for <9km when --strides > 0)",
+    )
     p_easy.add_argument(
         "--no-open-buffer",
         action="store_true",
@@ -1789,6 +1812,7 @@ def main() -> None:
             strides=args.strides,
             stride_sec=args.stride_sec,
             stride_rest=args.stride_rest,
+            cooldown_km=args.cooldown_km,
             open_buffer=not args.no_open_buffer,
         )
         if args.out:
